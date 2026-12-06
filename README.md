@@ -111,8 +111,11 @@ Run the FastAPI service from the repository root:
 uvicorn api:app --reload
 ```
 
-On Windows, double-click `run.bat` to start the same service. It uses
-`ingestion\.venv` when available and opens the API at
+On Windows, install the API dependencies with
+`py -3.13 -m pip install -r requirements-api.txt` (use an installed Python
+3.12+ version), then double-click `run.bat`. It uses a working
+`ingestion\.venv` when available; otherwise, it selects Python 3.12 or newer
+through the Windows `py` launcher or `PATH`. The API opens at
 `http://127.0.0.1:8000`.
 
 Send `POST /api/ask` with a JSON body such as

@@ -42,7 +42,7 @@ from ingestion.evaluate_chain import (
 from ingestion.prompt import SYSTEM_PROMPT_CANARY
 from ingestion.redirects import REDIRECT_CALCULATOR, REDIRECT_TIMETABLE
 from ingestion.load_supabase import _notice_row, notices_missing_published_at
-from ingestion.retrieve import retrieve
+from ingestion.retrieve import _raise_rpc_error, retrieve
 from ingestion.retrieval_config import SIMILARITY_DISTANCE_CUTOFF
 from ingestion.provider_config import (
     ProviderRuntimeConfig,
@@ -190,6 +190,26 @@ class CitationTests(unittest.TestCase):
 
 
 class RetrievalAndRoutingTests(unittest.TestCase):
+    def test_rpc_errors_log_http_status_and_code_without_response_body(self):
+        class ErrorResponse:
+            status_code = 401
+            text = '{"code":"PGRST301","message":"secret response detail"}'
+
+            def json(self):
+                return {"code": "PGRST301", "message": "secret response detail"}
+
+            def raise_for_status(self):
+                raise RuntimeError("HTTP 401")
+
+        with self.assertLogs("ingestion.retrieve", level="WARNING") as captured:
+            with self.assertRaisesRegex(RuntimeError, "HTTP 401"):
+                _raise_rpc_error(
+                    "search_chunks_similarity", ErrorResponse(), {"query_embedding"}
+                )
+        self.assertIn("http_status=401", captured.output[0])
+        self.assertIn("PGRST301", captured.output[0])
+        self.assertNotIn("secret response detail", captured.output[0])
+
     def test_full_evaluation_has_23_cases_and_required_columns(self):
         self.assertEqual(len(cases()), 23)
         self.assertEqual(
