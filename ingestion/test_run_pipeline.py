@@ -69,6 +69,23 @@ class RunPipelineOfflineTests(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def test_supabase_http_error_logs_status_and_code_without_response_body(self):
+        response = pipeline.requests.Response()
+        response.status_code = 409
+        response._content = b'{"code":"42P10","details":"sensitive response text"}'
+
+        class ErrorSession:
+            def request(self, *_args, **_kwargs):
+                return response
+
+        store = pipeline.RestStore("https://db.example.test", "not-a-secret", session=ErrorSession())
+        with self.assertLogs("ingestion.run_pipeline", level="ERROR") as captured:
+            with self.assertRaises(pipeline.requests.HTTPError):
+                store.request("POST", "chunks")
+        self.assertIn("http_status=409", captured.output[0])
+        self.assertIn("42P10", captured.output[0])
+        self.assertNotIn("sensitive response text", captured.output[0])
+
     def notice(self, notice_id="n1", content_hash="h1"):
         return {"_id":notice_id,"title":"Notice","url":"https://erp.gndec.ac.in/n","text":"content",
                 "content_hash":content_hash}
@@ -133,6 +150,8 @@ class RunPipelineOfflineTests(unittest.TestCase):
 
         self.assertTrue(store.chunk_rows)
         self.assertNotIn("index_version", store.chunk_rows[0])
+        self.assertEqual(store.chunk_rows[0]["embedding_status"], "succeeded")
+        self.assertIsNone(store.chunk_rows[0]["embedding_error"])
 
     def test_dry_run_performs_no_writes(self):
         api=FakeAPI({1:[self.notice()],2:[]}); store=FakeStore()

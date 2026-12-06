@@ -18,6 +18,11 @@ First-run order: manual full dry run, manual full real run, then let the six-hou
 
 The minimum notice text length is configurable with `MIN_NOTICE_TEXT_LENGTH` (default `40`).
 
+Successfully embedded chunk rows include `embedding_status="succeeded"` and
+`embedding_error=null`, matching the targeted chunk backfill writer. Supabase
+HTTP failures log only the status and PostgREST error code, not credentials or
+response bodies.
+
 ## Fetch safety (all notice fetches go through `ingestion/safe_fetch.py`)
 
 - https only, no credentials in URLs, standard port. **Notices come only from the host of `NOTICES_API_URL`** (default `infocascade-database.onrender.com`); no other host is contacted unless you list it in `SAFE_FETCH_ALLOWED_HOSTS` (comma separated, exact or subdomain match, for example `gndec.ac.in`). A blocked host is refused before any DNS lookup or connection. Note: the notices API carries only short summaries; the full notice text and PDFs are on the college site, so with the default a notice whose text is not in the API fails as `official_page_not_allowed` and nothing is written (the run exits 1 with a hint). The review gate's `ALLOWED_SOURCE_DOMAINS` (`gndec.ac.in`) only checks the link shown to students; it contacts nothing.

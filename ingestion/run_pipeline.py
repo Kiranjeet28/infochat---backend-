@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import sys
 import time
@@ -39,6 +40,18 @@ WARMUP_DEADLINE_SECONDS = 240
 MIN_TEXT_LENGTH = int(os.getenv("MIN_NOTICE_TEXT_LENGTH", "40"))
 ALLOWED_SOURCE_DOMAINS = tuple(filter(None, os.getenv("ALLOWED_SOURCE_DOMAINS", "gndec.ac.in").split(",")))
 CURRENT_STAGE = "startup"
+logger = logging.getLogger(__name__)
+
+
+def _postgrest_error_code(response: requests.Response) -> str | None:
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    code = payload.get("code") if isinstance(payload, dict) else None
+    if isinstance(code, str) and code.isascii() and code.isalnum() and len(code) <= 32:
+        return code
+    return None
 
 
 def decide_review_status(notice: dict[str, Any], *, duplicate_hash: bool = False) -> tuple[str, list[str]]:
@@ -112,7 +125,18 @@ class RestStore:
     def request(self, method: str, path: str, **kwargs: Any):
         headers = {**self.headers, **kwargs.pop("headers", {})}
         response = self.session.request(method, f"{self.url}/rest/v1/{path}", headers=headers, timeout=30, **kwargs)
-        response.raise_for_status()
+        try:
+            response.raise_for_status()
+        except requests.HTTPError:
+            logger.error(
+                "status=supabase_http_error stage=%s method=%s resource=%s http_status=%d error_code=%r",
+                CURRENT_STAGE,
+                method.upper(),
+                path.split("?", 1)[0],
+                response.status_code,
+                _postgrest_error_code(response),
+            )
+            raise
         return response
 
     def known(self) -> list[dict[str, Any]]:
@@ -345,6 +369,8 @@ def run(*, mode: str = "incremental", dry_run: bool = False, max_pages: int | No
             for chunk, vector in zip(chunk_rows, vectors):
                 chunk["embedding"] = vector
                 chunk["embedding_model"] = EMBEDDING_MODEL
+                chunk["embedding_status"] = "succeeded"
+                chunk["embedding_error"] = None
             prepared_chunks[row["notice_id"]] = chunk_rows
             summary["embeddings_written"] += len(vectors)
     summary["superseded"] = sum(bool(n.get("supersedes_id")) for n in processed)
