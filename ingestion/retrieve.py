@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from pathlib import Path
 from threading import Lock
@@ -20,6 +21,7 @@ from ingestion.retrieval_config import (
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
 REQUEST_TIMEOUT_SECONDS = 30
+logger = logging.getLogger(__name__)
 
 _embedding_model: Any | None = None
 _embedding_lock = Lock()
@@ -147,6 +149,12 @@ def _raise_rpc_error(function: str, response: requests.Response, parameters: set
         code = payload.get("code") if isinstance(payload, dict) else None
     except ValueError:
         payload, code = None, None
+    logger.warning(
+        "status=supabase_rpc_error function=%s http_status=%d error_code=%r",
+        function,
+        response.status_code,
+        code,
+    )
     if code in {"PGRST202", "PGRST203"}:
         raise RuntimeError(
             f"{code} from {function}; parameter names sent: {', '.join(sorted(parameters))}. "

@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import os as _os
+
+for _name in ("RATE_LIMIT_PER_MINUTE", "RATE_LIMIT_PER_DAY", "GLOBAL_DAILY_MODEL_CALLS"):
+    _os.environ.setdefault(_name, "0")  # off for these tests; limits are tested in test_limits.py
+
 import importlib.util
 import os
 from pathlib import Path
@@ -96,7 +101,10 @@ class ApiStartupTests(unittest.TestCase):
                 with env_patch, model_patch, chain_patch, TestClient(api.app) as client:
                     response = client.post("/api/ask", json={"question": "When is the exam?"})
                 self.assertEqual(response.status_code, 200)
-                self.assertEqual(set(response.json()), {"answer", "sources", "status", "sources_kind", "cached", "links"})
+                self.assertEqual(
+                    set(response.json()) - {"data_as_of"},
+                    {"answer", "sources", "status", "sources_kind", "cached", "links"},
+                )
                 self.assertFalse(response.json()["cached"])
                 self.assertEqual(response.json()["status"], "answered")
                 self.assertTrue(response.headers.get("X-Request-ID"))

@@ -12,13 +12,20 @@ from pathlib import Path
 from urllib.parse import urljoin
 
 import pdfplumber
-import requests
+import requests  # noqa: F401  (tests patch extract_text.requests.get)
 from bs4 import BeautifulSoup
+
+try:
+    from ingestion.safe_fetch import FetchError, HostNotAllowedError, HTML_TYPES, MAX_PDF_BYTES, MAX_TEXT_BYTES, PDF_TYPES, safe_get
+except ImportError:  # run directly from the ingestion folder
+    from safe_fetch import FetchError, HostNotAllowedError, HTML_TYPES, MAX_PDF_BYTES, MAX_TEXT_BYTES, PDF_TYPES, safe_get
 
 
 INPUT_PATH = Path(__file__).parent / "data" / "notices.json"
 OUTPUT_PATH = Path(__file__).parent / "data" / "notices_extracted.json"
-REQUEST_TIMEOUT_SECONDS = 60
+MAX_PDF_PAGES = 100
+MAX_TEXT_CHARS = 500_000
+FETCH_DEADLINE_SECONDS = 90
 PAGE_NUMBER = re.compile(r"^(?:page\s*)?\d+(?:\s*(?:of|/)\s*\d+)?$", re.IGNORECASE)
 DATE_PATTERN = re.compile(
     r"\b(?:\d{1,2}(?:st|nd|rd|th)?\s+[A-Z][a-z]+(?:\s+20\d{2})?|"
@@ -61,7 +68,7 @@ TOPIC_STOPWORDS = {
 }
 REPLACEMENT_CUE = re.compile(
     r"\b(?:revised|corrigendum|supersed(?:e|es|ed|ing)|in place of|replaces?|"
-    r"dates? extended|extension|re-opening|reopening|corrected)\b",
+    r"re-opening|reopening|corrected)\b",
     re.IGNORECASE,
 )
 
@@ -93,6 +100,14 @@ def clean_text(text: str, page_texts: list[str] | None = None) -> str:
     return "\n".join(cleaned_lines)
 
 
+class OfficialPageUnavailable(FetchError):
+    """The official notice page could not be read, so only a teaser is available."""
+
+
+class OfficialPageNotAllowed(OfficialPageUnavailable):
+    """The official page is on a host that is not allowed, so it was never contacted."""
+
+
 def _text_and_pdf_link(notice: dict) -> tuple[str, str | None]:
     html = notice.get("htmlContent") or ""
     soup = BeautifulSoup(html, "html.parser")
@@ -117,11 +132,12 @@ def _text_and_pdf_link(notice: dict) -> tuple[str, str | None]:
 
     # API htmlContent can be a short generated teaser. Prefer the official
     # notice body and its PDF attachment whenever that teaser points students
-    # elsewhere for the actual details.
+    # elsewhere for the actual details. The teaser is never used as the notice
+    # text when the official page cannot be read (that would replace real text).
     if notice_url:
         try:
-            response = requests.get(notice_url, timeout=REQUEST_TIMEOUT_SECONDS)
-            response.raise_for_status()
+            response = safe_get(notice_url, allowed_content_types=HTML_TYPES, max_bytes=MAX_TEXT_BYTES,
+                                deadline_seconds=FETCH_DEADLINE_SECONDS)
             page = BeautifulSoup(response.text, "html.parser")
             editor = page.select_one(".ql-editor")
             if editor:
@@ -134,9 +150,11 @@ def _text_and_pdf_link(notice: dict) -> tuple[str, str | None]:
                     return "", None
                 if official_text:
                     return clean_text(official_text), None
-        except requests.RequestException:
-            # Keep the API text as a fallback when the official page is down.
-            pass
+        except HostNotAllowedError as error:
+            raise OfficialPageNotAllowed(str(error)) from None
+        except FetchError as error:
+            raise OfficialPageUnavailable(str(error)) from None
+        raise OfficialPageUnavailable("official page has no readable notice body")
 
     return html_text, pdf_link
 
@@ -173,11 +191,13 @@ def _is_link_instructions(text: str) -> bool:
 
 
 def _extract_pdf(pdf_url: str) -> tuple[str, str]:
-    response = requests.get(pdf_url, timeout=REQUEST_TIMEOUT_SECONDS)
-    response.raise_for_status()
+    response = safe_get(pdf_url, allowed_content_types=PDF_TYPES, max_bytes=MAX_PDF_BYTES,
+                        deadline_seconds=FETCH_DEADLINE_SECONDS)
+    if b"%PDF" not in response.content[:1024]:
+        raise FetchError("file is not a PDF")
     with pdfplumber.open(BytesIO(response.content)) as pdf:
-        pages = [(page.extract_text() or "") for page in pdf.pages]
-    text = clean_text("\n".join(pages), page_texts=pages)
+        pages = [(page.extract_text() or "") for page in pdf.pages[:MAX_PDF_PAGES]]
+    text = clean_text("\n".join(pages), page_texts=pages)[:MAX_TEXT_CHARS]
     return text, "extracted" if text else "needs_ocr"
 
 
@@ -358,6 +378,25 @@ def _topic_tokens(title: str) -> set[str]:
     }
 
 
+def _notice_period_key(notice: dict) -> str | None:
+    metadata = notice.get("metadata") or {}
+    value = metadata.get("semester")
+    if not value:
+        source = "\n".join((notice.get("title") or "", notice.get("text") or ""))
+        match = SEMESTER_PATTERN.search(source)
+        value = match.group(0) if match else None
+    if not value:
+        return None
+
+    month_aliases = {
+        "january": "jan", "february": "feb", "march": "mar", "april": "apr",
+        "may": "may", "june": "jun", "july": "jul", "august": "aug",
+        "september": "sep", "october": "oct", "november": "nov", "december": "dec",
+    }
+    tokens = re.findall(r"[a-z]+|\d+", str(value).casefold())
+    return " ".join(month_aliases.get(token, token) for token in tokens)
+
+
 def link_notice_versions(notices: list[dict]) -> list[dict]:
     """Link only evidenced replacements; flag similar, unresolved notice pairs."""
     for notice in notices:
@@ -374,6 +413,10 @@ def link_notice_versions(notices: list[dict]) -> list[dict]:
             union = first_tokens | second_tokens
             topic_match = len(shared) >= 2 and bool(union) and len(shared) / len(union) >= 0.18
             if not topic_match:
+                continue
+            first_period = _notice_period_key(first)
+            second_period = _notice_period_key(second)
+            if first_period and second_period and first_period != second_period:
                 continue
 
             first_meta = first.get("metadata") or {}
@@ -437,6 +480,10 @@ def add_ingestion_status(notice: dict) -> dict:
     status = notice.get("extraction_status")
     if status == "needs_ocr":
         reason = "PDF has no extractable text; OCR is required."
+    elif status == "official_page_not_allowed":
+        reason = "The notice text is only on a host that is not allowed (SAFE_FETCH_ALLOWED_HOSTS); only the notices API is contacted."
+    elif status == "official_page_unreachable":
+        reason = "Official notice page could not be read; the API teaser text was not used."
     elif status == "pdf_error":
         error = notice.get("extraction_error", "unknown PDF extraction error")
         reason = f"PDF extraction failed: {error}"
@@ -472,10 +519,20 @@ def process_notices(notices: list[dict]) -> list[dict]:
             result = extract_notice_text(notice)
         except Exception as error:
             result = dict(notice)
-            _, pdf_url = _text_and_pdf_link(notice)
+            pdf_url = None
+            if not isinstance(error, OfficialPageUnavailable):  # do not fetch the failing page again
+                try:
+                    _, pdf_url = _text_and_pdf_link(notice)
+                except Exception:
+                    pdf_url = None
             result["pdf_url"] = pdf_url
             result["text"] = ""
-            result["extraction_status"] = "pdf_error"
+            if isinstance(error, OfficialPageNotAllowed):
+                result["extraction_status"] = "official_page_not_allowed"
+            elif isinstance(error, OfficialPageUnavailable):
+                result["extraction_status"] = "official_page_unreachable"
+            else:
+                result["extraction_status"] = "pdf_error"
             result["content_hash"] = hashlib.sha256(b"").hexdigest()
             result["metadata"] = extract_metadata(notice, "")
             result["extraction_error"] = str(error)

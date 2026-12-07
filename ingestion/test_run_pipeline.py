@@ -1,4 +1,5 @@
 """Offline orchestration checks using fake API and Supabase adapters."""
+import json
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -12,15 +13,19 @@ from ingestion import run_pipeline as pipeline
 
 class Response:
     url = "https://api.example.test/notices"
+    status_code = 200
+    headers = {"content-type": "application/json"}
     def __init__(self, items=None, error=None): self.items, self.error = items or [], error
     def raise_for_status(self):
         if self.error: raise self.error
     def json(self): return {"data":{"items":self.items}}
+    def iter_content(self, _size): yield json.dumps(self.json()).encode()
+    def close(self): pass
 
 
 class FakeAPI:
     def __init__(self, pages): self.pages, self.calls = pages, []
-    def get(self, _url, *, params, timeout):
+    def get(self, _url, *, params, timeout, **_kwargs):
         self.calls.append(params["page"])
         value = self.pages.get(params["page"], [])
         if isinstance(value, Exception): raise value
@@ -29,12 +34,20 @@ class FakeAPI:
 
 class FakeStore:
     url, key = "https://db.example.test", "not-a-secret"
-    def __init__(self, known=()): self.rows=list(known); self.writes=[]
+    def __init__(self, known=(), chunked=None):
+        self.rows=list(known)
+        self.chunked_ids = {str(row["notice_id"]) for row in self.rows} if chunked is None else set(chunked)
+        self.writes=[]
+        self.chunk_rows=[]
     def known(self): return self.rows
+    def chunked_notice_ids(self): return self.chunked_ids
     def version(self): return "4"
     def persist_notice(self, *args): self.writes.append(("notice",args))
     def delete_chunks(self, *args): self.writes.append(("delete",args))
-    def write_chunks(self, *args): self.writes.append(("chunks",args)); return 0
+    def write_chunks(self, rows):
+        self.writes.append(("chunks",(rows,)))
+        self.chunk_rows.extend(rows)
+        return 0
     def mark_superseded(self, *args): self.writes.append(("superseded",args))
     def withdrawn_available(self): return True
     def withdraw_missing(self, *args): self.writes.append(("withdraw",args))
@@ -51,6 +64,28 @@ def processed(notices):
 
 
 class RunPipelineOfflineTests(unittest.TestCase):
+    def setUp(self):
+        patcher = patch("ingestion.safe_fetch._getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 0))])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_supabase_http_error_logs_status_and_code_without_response_body(self):
+        response = pipeline.requests.Response()
+        response.status_code = 409
+        response._content = b'{"code":"42P10","details":"sensitive response text"}'
+
+        class ErrorSession:
+            def request(self, *_args, **_kwargs):
+                return response
+
+        store = pipeline.RestStore("https://db.example.test", "not-a-secret", session=ErrorSession())
+        with self.assertLogs("ingestion.run_pipeline", level="ERROR") as captured:
+            with self.assertRaises(pipeline.requests.HTTPError):
+                store.request("POST", "chunks")
+        self.assertIn("http_status=409", captured.output[0])
+        self.assertIn("42P10", captured.output[0])
+        self.assertNotIn("sensitive response text", captured.output[0])
+
     def notice(self, notice_id="n1", content_hash="h1"):
         return {"_id":notice_id,"title":"Notice","url":"https://erp.gndec.ac.in/n","text":"content",
                 "content_hash":content_hash}
@@ -61,11 +96,63 @@ class RunPipelineOfflineTests(unittest.TestCase):
             code, summary=pipeline.run(api_url="https://api.example.test",store=store,session=api,processor=processed)
         self.assertEqual(api.calls,[1]); self.assertEqual(summary["unchanged"],1); self.assertEqual(code,0)
 
+    def test_existing_notice_without_chunks_is_backfilled(self):
+        notice = self.notice()
+        notice["text"] = "content " * 10
+        api=FakeAPI({1:[notice]}); store=FakeStore(
+            [{"notice_id":"n1","content_hash":"h1"}], chunked=set()
+        )
+
+        class FakeEmbedder:
+            def embed(self, _texts):
+                yield [0.0] * pipeline.EMBEDDING_DIMENSIONS
+
+        with patch.object(pipeline,"warm_up"), patch.object(pipeline,"bump_kb_version") as bump, patch.object(
+            pipeline.RecursiveCharacterTextSplitter,
+            "from_tiktoken_encoder",
+            return_value=FakeSplitter(),
+        ):
+            pipeline.run(
+                api_url="https://api.example.test",
+                store=store,
+                session=api,
+                processor=processed,
+                embedder_factory=FakeEmbedder,
+            )
+
+        self.assertTrue(store.chunk_rows)
+        bump.assert_called_once_with(store.url, store.key)
+
     def test_full_fetches_through_empty_page_and_honors_cap(self):
         api=FakeAPI({1:[self.notice()],2:[]}); store=FakeStore()
         with patch.object(pipeline,"warm_up"), patch.object(pipeline,"bump_kb_version"), patch.object(pipeline.RecursiveCharacterTextSplitter,"from_tiktoken_encoder",return_value=FakeSplitter()):
             _, summary=pipeline.run(mode="full",max_pages=3,api_url="https://api.example.test",store=store,session=api,processor=processed)
         self.assertEqual(api.calls,[1,2]); self.assertTrue(summary["fetched"])
+
+    def test_chunk_rows_match_supabase_schema(self):
+        notice = self.notice()
+        notice["text"] = "content " * 10
+        api=FakeAPI({1:[notice],2:[]}); store=FakeStore()
+
+        class FakeEmbedder:
+            def embed(self, _texts):
+                yield [0.0] * pipeline.EMBEDDING_DIMENSIONS
+
+        with patch.object(pipeline,"warm_up"), patch.object(pipeline,"bump_kb_version"), patch.object(pipeline.RecursiveCharacterTextSplitter,"from_tiktoken_encoder",return_value=FakeSplitter()):
+            pipeline.run(
+                mode="full",
+                max_pages=3,
+                api_url="https://api.example.test",
+                store=store,
+                session=api,
+                processor=processed,
+                embedder_factory=FakeEmbedder,
+            )
+
+        self.assertTrue(store.chunk_rows)
+        self.assertNotIn("index_version", store.chunk_rows[0])
+        self.assertEqual(store.chunk_rows[0]["embedding_status"], "succeeded")
+        self.assertIsNone(store.chunk_rows[0]["embedding_error"])
 
     def test_dry_run_performs_no_writes(self):
         api=FakeAPI({1:[self.notice()],2:[]}); store=FakeStore()
@@ -106,11 +193,60 @@ class RunPipelineOfflineTests(unittest.TestCase):
             _,_=pipeline.run(api_url="https://api.example.test",store=store,session=api,processor=processed)
         self.assertIn(("superseded",("old","new")),store.writes)
 
+    def test_incremental_keeps_different_open_elective_sessions_separate(self):
+        stored = [
+            {
+                "notice_id": "extension-2026",
+                "title": "Notice of Open Elective Choice Filling dates extended up to 7.7.26",
+                "category": "Academics",
+                "department": None,
+                "published_at": "July 6, 2026",
+                "review_status": "needs_review",
+                "superseded_by": None,
+                "content_hash": "extension-hash",
+            },
+            {
+                "notice_id": "oe-2026",
+                "title": "OE-II Choice Filling Notice with Syllabus for Session Jan- June 2026",
+                "category": "Academics",
+                "department": None,
+                "semester": "Jan-June 2026",
+                "published_at": "June 23, 2026",
+                "review_status": "needs_review",
+                "superseded_by": None,
+                "content_hash": "oe-2026-hash",
+            },
+        ]
+        latest = self.notice("oe-2027", "oe-2027-hash")
+        latest.update(
+            title="Open elective-II choice notice with Syllabus for session Jan-June 2027",
+            text="The open elective choices and syllabus for the January-June 2027 session are available.",
+            category="Academics",
+            department=None,
+            metadata={"semester": "Jan-June 2027"},
+        )
+        api = FakeAPI({1: [latest], 2: []})
+        store = FakeStore(stored)
+
+        with patch.object(pipeline, "warm_up"):
+            _, summary = pipeline.run(
+                mode="incremental",
+                dry_run=True,
+                api_url="https://api.example.test",
+                store=store,
+                session=api,
+                processor=processed,
+            )
+
+        self.assertEqual(summary["needs_review"], {})
+        self.assertEqual(summary["new"], 1)
+
     def test_workflow_has_schedule_guard_and_structural_order(self):
         workflow=Path(__file__).parents[1]/".github/workflows/cascadeiq-ingest.yml"
         source=workflow.read_text(encoding="utf-8")
         self.assertIn("schedule:",source)
         self.assertIn("if: github.event_name == 'workflow_dispatch' || vars.INGEST_ENABLED == 'true'",source)
+        self.assertIn("SAFE_FETCH_ALLOWED_HOSTS:",source)
         self.assertLess(source.index("jobs:"),source.index("  ingest:"))
         self.assertLess(source.index("  ingest:"),source.index("    steps:"))
 

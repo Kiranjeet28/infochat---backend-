@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import sys
 import time
@@ -24,19 +25,33 @@ from ingestion.compat_uuid_utils import ensure_uuid_utils  # noqa: E402
 ensure_uuid_utils()
 from ingestion.embedding_config import EMBEDDING_MODEL, EMBEDDING_CACHE_DIR, create_embedding_model  # noqa: E402
 from ingestion.extract_text import process_notices, link_notice_versions  # noqa: E402
+from ingestion.safe_fetch import JSON_TYPES, MAX_TEXT_BYTES, safe_get  # noqa: E402
 from ingestion.cache_store import bump_kb_version, read_kb_version  # noqa: E402
 from ingestion.chunk_notices import (  # noqa: E402
     CHUNK_OVERLAP_TOKENS, CHUNK_SIZE_TOKENS, EMBEDDING_DIMENSIONS,
-    INDEX_VERSION, chunk_notice,
+    chunk_notice,
 )
 from langchain_text_splitters import RecursiveCharacterTextSplitter  # noqa: E402
 
+API_CONNECT_TIMEOUT = 10
 API_TIMEOUT = 90
 WARMUP_ATTEMPTS = 4
-WARMUP_TOTAL_SECONDS = 240
+WARMUP_DEADLINE_SECONDS = 240
 MIN_TEXT_LENGTH = int(os.getenv("MIN_NOTICE_TEXT_LENGTH", "40"))
 ALLOWED_SOURCE_DOMAINS = tuple(filter(None, os.getenv("ALLOWED_SOURCE_DOMAINS", "gndec.ac.in").split(",")))
 CURRENT_STAGE = "startup"
+logger = logging.getLogger(__name__)
+
+
+def _postgrest_error_code(response: requests.Response) -> str | None:
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    code = payload.get("code") if isinstance(payload, dict) else None
+    if isinstance(code, str) and code.isascii() and code.isalnum() and len(code) <= 32:
+        return code
+    return None
 
 
 def decide_review_status(notice: dict[str, Any], *, duplicate_hash: bool = False) -> tuple[str, list[str]]:
@@ -110,12 +125,27 @@ class RestStore:
     def request(self, method: str, path: str, **kwargs: Any):
         headers = {**self.headers, **kwargs.pop("headers", {})}
         response = self.session.request(method, f"{self.url}/rest/v1/{path}", headers=headers, timeout=30, **kwargs)
-        response.raise_for_status()
+        try:
+            response.raise_for_status()
+        except requests.HTTPError:
+            logger.error(
+                "status=supabase_http_error stage=%s method=%s resource=%s http_status=%d error_code=%r",
+                CURRENT_STAGE,
+                method.upper(),
+                path.split("?", 1)[0],
+                response.status_code,
+                _postgrest_error_code(response),
+            )
+            raise
         return response
 
     def known(self) -> list[dict[str, Any]]:
-        response = self.request("GET", "notices", params={"select":"notice_id,content_hash,title,category,department,published_at,review_status,superseded_by", "limit":10000})
+        response = self.request("GET", "notices", params={"select":"notice_id,content_hash,title,category,department,semester,published_at,review_status,superseded_by", "limit":10000})
         return response.json()
+
+    def chunked_notice_ids(self) -> set[str]:
+        response = self.request("GET", "chunks", params={"select":"notice_id", "limit":10000})
+        return {str(row["notice_id"]) for row in response.json() if row.get("notice_id")}
 
     def version(self) -> str:
         return read_kb_version(self.url, self.key)
@@ -158,9 +188,14 @@ class RestStore:
         return invalidated
 
 
+def _api_get(session: Any, api_url: str, params: dict[str, Any], *, timeout: tuple[float, float], deadline: float | None):
+    return safe_get(api_url, allowed_content_types=JSON_TYPES, max_bytes=MAX_TEXT_BYTES, timeout=timeout,
+                    deadline_seconds=deadline, session=session, params=params,
+                    extra_allowed_hosts=(urlparse(api_url).hostname or "",))
+
+
 def fetch_page(session: Any, api_url: str, page: int) -> list[dict[str, Any]]:
-    response = session.get(api_url, params={"page":page,"pageSize":9,"sort":"latest"}, timeout=API_TIMEOUT)
-    response.raise_for_status()
+    response = _api_get(session, api_url, {"page":page,"pageSize":9,"sort":"latest"}, timeout=(API_CONNECT_TIMEOUT, 60), deadline=API_TIMEOUT)
     items = response.json().get("data", {}).get("items", [])
     stamp = datetime.now(timezone.utc).isoformat()
     for item in items:
@@ -169,19 +204,25 @@ def fetch_page(session: Any, api_url: str, page: int) -> list[dict[str, Any]]:
 
 
 def warm_up(session: Any, api_url: str) -> None:
+    """Wake the notices API: few attempts, exponential backoff, one overall deadline."""
     started = time.monotonic()
+    deadline = float(os.getenv("WARMUP_DEADLINE_SECONDS", WARMUP_DEADLINE_SECONDS))
     delay = 2
     last_error: Exception | None = None
     for attempt in range(WARMUP_ATTEMPTS):
+        left = deadline - (time.monotonic() - started)
+        if left <= 0:
+            break
         try:
-            response = session.get(api_url, params={"page":1,"pageSize":1,"sort":"latest"}, timeout=API_TIMEOUT)
-            response.raise_for_status()
+            _api_get(session, api_url, {"page":1,"pageSize":1,"sort":"latest"}, timeout=(API_CONNECT_TIMEOUT, API_TIMEOUT), deadline=left)
             return
         except requests.RequestException as error:
             last_error = error
-            if attempt + 1 < WARMUP_ATTEMPTS and time.monotonic() - started + delay < WARMUP_TOTAL_SECONDS:
+            if attempt + 1 < WARMUP_ATTEMPTS and time.monotonic() - started + delay < deadline:
                 time.sleep(delay)
                 delay = min(delay * 2, 30)
+            else:
+                break
     raise RuntimeError("Notices API warm-up/fetch failed before database access") from last_error
 
 
@@ -209,6 +250,7 @@ def run(*, mode: str = "incremental", dry_run: bool = False, max_pages: int | No
     CURRENT_STAGE = "supabase_read_known_notices"
     known_rows = store.known()
     known = {str(r["notice_id"]):r for r in known_rows}
+    chunked_notice_ids = store.chunked_notice_ids()
     existing_hashes = {r["content_hash"] for r in known_rows if r.get("content_hash")}
     fetched: list[dict[str, Any]] = []
     processed_incremental: list[dict[str, Any]] = []
@@ -242,7 +284,8 @@ def run(*, mode: str = "incremental", dry_run: bool = False, max_pages: int | No
         candidates = []
         for row in known_rows:
             candidates.append({"_id": str(row["notice_id"]), "title": row.get("title") or "",
-                "metadata": {"category": row.get("category"), "department": row.get("department"), "date": row.get("published_at")},
+                "metadata": {"category": row.get("category"), "department": row.get("department"),
+                    "semester": row.get("semester"), "date": row.get("published_at")},
                 "text": "", "content_hash": row.get("content_hash"), "extraction_confidence": 1.0,
                 "version_status": "no_match", "_stored_candidate": True})
         for notice in processed:
@@ -277,6 +320,8 @@ def run(*, mode: str = "incremental", dry_run: bool = False, max_pages: int | No
                 "needs_ocr": "needs_ocr",
                 "pdf_error": "pdf_extraction_error",
                 "no_text_or_pdf": "no_text_or_pdf",
+                "official_page_unreachable": "official_page_unreachable",
+                "official_page_not_allowed": "official_page_not_allowed",
             }.get(status, "no_usable_text")
             summary["failed_notices"][notice_id] = failure_code
             continue
@@ -293,6 +338,13 @@ def run(*, mode: str = "incremental", dry_run: bool = False, max_pages: int | No
         if prior and prior.get("content_hash") == notice.get("content_hash"):
             summary["unchanged"] += 1
             # Preserve a hand-set review decision for identical content.
+            if notice_id not in chunked_notice_ids:
+                changed_notices.append((notice, False))
+                if (
+                    prior.get("review_status") != notice.get("review_status")
+                    or (notice.get("review_status") == "ok" and str(notice.get("text") or "").strip())
+                ):
+                    changed_ids.add(notice_id)
             continue
         if notice.get("content_hash") in existing_hashes:
             summary["unchanged"] += 1
@@ -323,7 +375,8 @@ def run(*, mode: str = "incremental", dry_run: bool = False, max_pages: int | No
             for chunk, vector in zip(chunk_rows, vectors):
                 chunk["embedding"] = vector
                 chunk["embedding_model"] = EMBEDDING_MODEL
-                chunk["index_version"] = INDEX_VERSION
+                chunk["embedding_status"] = "succeeded"
+                chunk["embedding_error"] = None
             prepared_chunks[row["notice_id"]] = chunk_rows
             summary["embeddings_written"] += len(vectors)
     summary["superseded"] = sum(bool(n.get("supersedes_id")) for n in processed)
@@ -358,7 +411,10 @@ def run(*, mode: str = "incremental", dry_run: bool = False, max_pages: int | No
         summary["cache_entries_invalidated"] = store.invalidate(changed_ids)
         bump_kb_version(store.url, store.key)
     total = max(1, len(processed))
-    if summary["failed"] / total > .20: raise RuntimeError("More than 20 percent of notices failed processing")
+    if summary["failed"] / total > .20:
+        if summary["failed_notices"] and set(summary["failed_notices"].values()) == {"official_page_not_allowed"}:
+            raise RuntimeError("Notice text is only on blocked hosts")
+        raise RuntimeError("More than 20 percent of notices failed processing")
     if summary["failed"]:
         summary["warnings"].append("some notices failed processing")
     summary["duration_seconds"] = round(time.monotonic() - started, 2)
@@ -388,6 +444,9 @@ def main(argv: list[str] | None = None) -> int:
                 safe_error = "Notices API warm-up failed after retries; check NOTICES_API_URL and API availability."
             elif str(error) == "More than 20 percent of notices failed processing":
                 safe_error = "More than 20% of fetched notices failed extraction; inspect source records and extraction status."
+            elif str(error) == "Notice text is only on blocked hosts":
+                safe_error = ("The notices API only carries short summaries; the full text is on hosts that are not allowed. "
+                              "Nothing was written. To ingest full text, set SAFE_FETCH_ALLOWED_HOSTS=gndec.ac.in.")
             elif str(error).startswith("Embedding dimension mismatch:"):
                 safe_error = "Embedding dimension mismatch; verify the configured embedding model output."
         summary = {"mode":args.mode,"dry_run":args.dry_run,"failed":1,"stage":CURRENT_STAGE,"error_type":type(error).__name__,"error":safe_error}
