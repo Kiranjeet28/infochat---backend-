@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import json
+import re
 import unittest
 from datetime import date
 from contextlib import redirect_stdout
@@ -43,7 +44,7 @@ from ingestion.evaluate_chain import (
 from ingestion.prompt import SYSTEM_PROMPT_CANARY
 from ingestion.redirects import REDIRECT_CALCULATOR, REDIRECT_TIMETABLE
 from ingestion.load_supabase import _notice_row, notices_missing_published_at
-from ingestion.retrieve import _raise_rpc_error, retrieve
+from ingestion.retrieve import _normalize_keyword_query, _raise_rpc_error, retrieve
 from ingestion.retrieval_config import SIMILARITY_DISTANCE_CUTOFF
 from ingestion.provider_config import (
     ProviderRuntimeConfig,
@@ -233,6 +234,115 @@ class RetrievalAndRoutingTests(unittest.TestCase):
         self.assertEqual(calls, ["When did the May 2026 exam happen?"])
         self.assertEqual(documents, [])
         self.assertIsNone(_historical_search_query("Tell me about the May 2026 exam"))
+
+    def test_exam_query_variations_retrieve_same_notice_without_rewriting_semantic_queries(self):
+        questions = [
+            "GNDEC final date sheet",
+            "Final date sheet",
+            "When will GNDEC final exams start?",
+            "Has the final examination started?",
+            "GNDEC November 2026 examination schedule",
+            "End Semester Examination November 2026",
+            "Final examination date sheet for GNDEC",
+            "GNDEC ESE November 2026",
+        ]
+        notice = {
+            "chunk_id": "official-exam-notice",
+            "notice_id": "notice-2026-11",
+            "chunk_text": (
+                "GNDEC Guru Nanak Dev Engineering College Ludhiana official final date sheet "
+                "for the final examination, End Semester Examination (ESE), November 2026 "
+                "examination schedule."
+            ),
+            "title": "Official final examination date sheet, November 2026",
+        }
+        searchable_text = set(re.findall(r"\w+", notice["chunk_text"].casefold()))
+        embedded_questions = []
+        sessions = []
+
+        class MatchingSession:
+            def __init__(self):
+                self.payloads = []
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def post(self, url, *, json, **_kwargs):
+                self.payloads.append((url, json))
+                if url.endswith("/search_chunks_similarity"):
+                    return FakeResponse([{**notice, "score": 0.9}])
+                query_terms = set(re.findall(r"\w+", json["search_query"].casefold()))
+                rows = [{**notice, "score": 0.8}] if query_terms <= searchable_text else []
+                return FakeResponse(rows)
+
+        class RecordingEmbedding:
+            def embed(self, values):
+                embedded_questions.extend(values)
+                return iter([FakeVector([0.1]) for _ in values])
+
+        def make_session():
+            session = MatchingSession()
+            sessions.append(session)
+            return session
+
+        with patch.dict(
+            os.environ,
+            {"SUPABASE_URL": "https://offline.invalid", "SUPABASE_SERVICE_ROLE_KEY": "test-key"},
+        ), patch("ingestion.retrieve._embedding_model", RecordingEmbedding()), patch(
+            "ingestion.retrieve.requests.Session", side_effect=make_session
+        ):
+            for question in questions:
+                result = retrieve(question, department="CSE", semester="6", diagnostics=True)
+                self.assertEqual(
+                    [row["chunk_id"] for row in result["results"]],
+                    ["official-exam-notice"],
+                    question,
+                )
+
+        self.assertEqual(embedded_questions, questions)
+        self.assertEqual(len(sessions), len(questions))
+        for session in sessions:
+            similarity_payload, keyword_payload = [payload for _, payload in session.payloads]
+            self.assertEqual(similarity_payload["filter_department"], "CSE")
+            self.assertEqual(similarity_payload["filter_semester"], "6")
+            self.assertEqual(keyword_payload["filter_department"], "CSE")
+            self.assertEqual(keyword_payload["filter_semester"], "6")
+
+    def test_institution_aliases_normalize_only_keyword_queries(self):
+        expected = "final date sheet"
+        self.assertEqual(_normalize_keyword_query("GNDEC final date sheet"), expected)
+        self.assertEqual(
+            _normalize_keyword_query("Guru Nanak Dev Engineering College, Ludhiana final date sheet"),
+            expected,
+        )
+        self.assertEqual(_normalize_keyword_query("G.N.D.E.C. final date sheet"), expected)
+
+    def test_original_question_is_preserved_for_retrieval_and_answer_generation(self):
+        question = "  GNDEC ESE November 2026?  "
+        retrieved_questions = []
+        prompts = []
+        document = Document(
+            page_content="The official November examination notice.",
+            metadata={"title": "Official examination notice"},
+        )
+
+        def generate(prompt):
+            prompts.append(prompt.to_string())
+            return {"text": "The notice is for November 2026 [1].", "status": "generated"}
+
+        chain = build_answer_chain(
+            retriever=RunnableLambda(
+                lambda query: retrieved_questions.append(query) or [document]
+            ),
+            answer_generator=generate,
+        )
+        result = chain.invoke({"question": question})
+        self.assertEqual(retrieved_questions, [question])
+        self.assertIn(question, prompts[0])
+        self.assertEqual(result["status"], "answered")
 
     def test_rpc_errors_log_http_status_and_code_without_response_body(self):
         class ErrorResponse:
@@ -538,7 +648,7 @@ class RetrievalAndRoutingTests(unittest.TestCase):
         self.assertEqual(model_refusal["status"], "not_found_model")
         self.assertEqual(retrieval_refusal["status"], "not_found_retrieval")
 
-    def test_cutoff_applies_per_candidate_and_excludes_unmeasured_keyword_rows(self):
+    def test_semantic_cutoff_and_keyword_eligibility_are_independent(self):
         similarity = [
             {"chunk_id": "a", "chunk_text": "A", "score": 0.20},
             {"chunk_id": "b", "chunk_text": "B", "score": 0.66},
@@ -555,25 +665,73 @@ class RetrievalAndRoutingTests(unittest.TestCase):
             with patch("ingestion.retrieve._embedding_model", fake_model):
                 with patch("ingestion.retrieve.requests.Session", return_value=fake_session):
                     result = retrieve("test", diagnostics=True)
-        self.assertEqual({row["chunk_id"] for row in result["results"]}, {"a", "c"})
-        self.assertTrue(
-            all(
-                row["similarity_distance"] < SIMILARITY_DISTANCE_CUTOFF
-                for row in result["results"]
-            )
-        )
+        rows = {row["chunk_id"]: row for row in result["results"]}
+        self.assertEqual(set(rows), {"a", "b", "c", "d"})
+        self.assertLess(rows["c"]["similarity_distance"], SIMILARITY_DISTANCE_CUTOFF)
+        self.assertGreater(rows["b"]["similarity_distance"], SIMILARITY_DISTANCE_CUTOFF)
+        self.assertNotIn("similarity_distance", rows["d"])
 
-    def test_no_passing_chunks_returns_not_found(self):
+    def test_no_passing_semantic_or_keyword_chunks_returns_not_found(self):
         similarity = [{"chunk_id": "a", "chunk_text": "A", "score": 0.8}]
-        keywords = [{"chunk_id": "a", "chunk_text": "A", "score": 0.9}]
         fake_model = type("FakeEmbedding", (), {"embed": lambda _self, _texts: iter([FakeVector([0.1])])})()
         with patch.dict(os.environ, {"SUPABASE_URL": "https://offline.invalid", "SUPABASE_SERVICE_ROLE_KEY": "test-key"}):
             with patch("ingestion.retrieve._embedding_model", fake_model):
                 with patch(
                     "ingestion.retrieve.requests.Session",
-                    return_value=FakeSession([FakeResponse(similarity), FakeResponse(keywords)]),
+                    return_value=FakeSession([FakeResponse(similarity), FakeResponse([])]),
                 ):
                     self.assertEqual(retrieve("test"), "not found")
+
+    def test_rrf_deduplicates_chunks_and_ranks_combined_channel_scores(self):
+        similarity = [
+            {"chunk_id": "a", "chunk_text": "A", "score": 0.20},
+            {"chunk_id": "b", "chunk_text": "B", "score": 0.66},
+            {"chunk_id": "b", "chunk_text": "B duplicate", "score": 0.67},
+            {"chunk_id": "c", "chunk_text": "C", "score": 0.64},
+        ]
+        keywords = [
+            {"chunk_id": "b", "chunk_text": "B", "score": 0.9},
+            {"chunk_id": "d", "chunk_text": "D", "score": 0.8},
+            {"chunk_id": "a", "chunk_text": "A", "score": 0.7},
+            {"chunk_id": "d", "chunk_text": "D duplicate", "score": 0.6},
+        ]
+        fake_model = type("FakeEmbedding", (), {"embed": lambda _self, _texts: iter([FakeVector([0.1])])})()
+        fake_session = FakeSession([FakeResponse(similarity), FakeResponse(keywords)])
+        with patch.dict(os.environ, {"SUPABASE_URL": "https://offline.invalid", "SUPABASE_SERVICE_ROLE_KEY": "test-key"}):
+            with patch("ingestion.retrieve._embedding_model", fake_model):
+                with patch("ingestion.retrieve.requests.Session", return_value=fake_session):
+                    result = retrieve("test", diagnostics=True)["results"]
+        self.assertEqual([row["chunk_id"] for row in result], ["b", "a", "d", "c"])
+        self.assertEqual(len({row["chunk_id"] for row in result}), len(result))
+        self.assertAlmostEqual(result[0]["rrf_score"], 1 / 62 + 1 / 61)
+        self.assertAlmostEqual(result[1]["rrf_score"], 1 / 61 + 1 / 63)
+
+    def test_empty_unrelated_and_ambiguous_queries_do_not_return_irrelevant_notices(self):
+        class PoorMatchEmbedding:
+            def embed(self, _questions):
+                return iter([FakeVector([0.1])])
+
+        class NoKeywordMatchesSession:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def post(self, url, **_kwargs):
+                rows = [{"chunk_id": "unrelated", "chunk_text": "An unrelated notice", "score": 0.9}]
+                return FakeResponse(rows if url.endswith("/search_chunks_similarity") else [])
+
+        with patch.dict(
+            os.environ,
+            {"SUPABASE_URL": "https://offline.invalid", "SUPABASE_SERVICE_ROLE_KEY": "test-key"},
+        ), patch("ingestion.retrieve._embedding_model", PoorMatchEmbedding()), patch(
+            "ingestion.retrieve.requests.Session", return_value=NoKeywordMatchesSession()
+        ):
+            with self.assertRaisesRegex(ValueError, "question must not be empty"):
+                retrieve("  \n ")
+            self.assertEqual(retrieve("What are the campus bus timings?"), "not found")
+            self.assertEqual(retrieve("What date?"), "not found")
 
     def test_no_evidence_does_not_invoke_model(self):
         calls = []

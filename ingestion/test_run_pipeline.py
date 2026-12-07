@@ -58,6 +58,11 @@ class FakeSplitter:
     def split_text(self, text): return [text]
 
 
+class FakeEmbedder:
+    def embed(self, _texts):
+        yield [0.0] * pipeline.EMBEDDING_DIMENSIONS
+
+
 def processed(notices):
     return [dict(n, notice_id=n.get("_id"), text=n.get("text", "x"), content_hash=n.get("content_hash", "h"),
                  extraction_confidence=.9, published_at="2026-10-01T00:00:00Z", version_status="no_match") for n in notices]
@@ -126,7 +131,7 @@ class RunPipelineOfflineTests(unittest.TestCase):
     def test_full_fetches_through_empty_page_and_honors_cap(self):
         api=FakeAPI({1:[self.notice()],2:[]}); store=FakeStore()
         with patch.object(pipeline,"warm_up"), patch.object(pipeline,"bump_kb_version"), patch.object(pipeline.RecursiveCharacterTextSplitter,"from_tiktoken_encoder",return_value=FakeSplitter()):
-            _, summary=pipeline.run(mode="full",max_pages=3,api_url="https://api.example.test",store=store,session=api,processor=processed)
+            _, summary=pipeline.run(mode="full",max_pages=3,api_url="https://api.example.test",store=store,session=api,processor=processed,embedder_factory=FakeEmbedder)
         self.assertEqual(api.calls,[1,2]); self.assertTrue(summary["fetched"])
 
     def test_chunk_rows_match_supabase_schema(self):
@@ -190,7 +195,7 @@ class RunPipelineOfflineTests(unittest.TestCase):
         new.update(title="Updated exam date sheet semester 5",text="This notice replaces the previous schedule.",category="Examinations",department="CSE")
         api=FakeAPI({1:[new]}); store=FakeStore([old])
         with patch.object(pipeline,"warm_up"), patch.object(pipeline,"bump_kb_version"), patch.object(pipeline.RecursiveCharacterTextSplitter,"from_tiktoken_encoder",return_value=FakeSplitter()):
-            _,_=pipeline.run(api_url="https://api.example.test",store=store,session=api,processor=processed)
+            _,_=pipeline.run(api_url="https://api.example.test",store=store,session=api,processor=processed,embedder_factory=FakeEmbedder)
         self.assertIn(("superseded",("old","new")),store.writes)
 
     def test_incremental_keeps_different_open_elective_sessions_separate(self):
