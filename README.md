@@ -124,6 +124,11 @@ Send `POST /api/ask` with a JSON body such as
 `answered`, `not_found`, or `invalid_citation`; upstream failures return a
 generic `502` error.
 
+For future-looking exam or session questions, retrieval also searches for the
+most recent comparable past notices. Answers prioritize confirmed upcoming
+notices; otherwise they identify historical details as past, and only offer an
+unconfirmed estimate when at least two comparable past cycles support a pattern.
+
 Each notice also records `index_status` (`indexed`, `failed`, or `skipped`), an
 `index_status_reason` where applicable, the `index_version`, and
 `index_status_at`. The chunking run marks superseded or `needs_review` notices as

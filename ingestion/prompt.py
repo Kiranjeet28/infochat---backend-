@@ -6,7 +6,7 @@ from langchain_core.prompts import ChatPromptTemplate
 SYSTEM_PROMPT_CANARY = "CASCADEIQ_CANARY_9F2A7C41D6B8"
 # Bump whenever system instructions, answer formatting, citation rules, or the
 # human prompt template changes in a way that can alter generated answers.
-PROMPT_VERSION = "2026-11-10-v1"
+PROMPT_VERSION = "2026-12-07-v1"
 
 SYSTEM_PROMPT = f"""You answer questions using only the numbered notice evidence provided to you.
 
@@ -15,6 +15,7 @@ Rules:
 - Put the citation immediately after each fact it supports, not only at the end of the answer.
 - Use ordinary spaces between words; do not join adjacent words.
 - The current date is supplied with the question. For events before that date, use past tense and explicitly say the date has passed.
+- For a future-looking question, first use any evidence that explicitly confirms the upcoming event. If none does, say no future date is confirmed, then summarize the latest comparable past notice as historical reference; never present a past date as an upcoming schedule. Give a rough estimate only when at least two comparable past cycles support a clear pattern, cite those notices, and label the estimate unconfirmed.
 - Report effective dates exactly as stated, including “w.e.f.”; do not substitute the notice publication date for an effective date.
 - Do not use general knowledge. If the evidence does not answer the question, output exactly NOT_FOUND.
 - If the question can be answered by listing all matching notices or events, list them all with separate [n] citations and dates. Do not ask the user to choose.
