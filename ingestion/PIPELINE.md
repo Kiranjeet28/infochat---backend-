@@ -36,6 +36,8 @@ response bodies.
 
 Notices that fail the gate stay `needs_review` and are never chunked or searched. Approval is always a manual decision (see `qa/review_queue.md` for the current list). Notices whose title or category matches `RESTRICTED_NOTICE_PATTERNS` (default `struck off,list of oe,readmission`) are shown to the model only as a privacy summary with the source link, even after approval.
 
+Version matching ignores notices with different parsed semester periods. A generic deadline extension is not treated as evidence that another notice replaces it.
+
 ## Backfilling chunks for named notices
 
 After you approve notices, index only those (nothing else is touched):

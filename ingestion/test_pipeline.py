@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 import requests
 
-from extract_text import process_notices
+from extract_text import link_notice_versions, process_notices
 
 
 def make_notice(**overrides):
@@ -24,6 +24,36 @@ def make_notice(**overrides):
 
 
 class IngestionPipelineTests(unittest.TestCase):
+    def test_open_elective_extension_does_not_conflict_with_other_sessions(self):
+        notices = [
+            {
+                "_id": "extension-2026",
+                "title": "Notice of Open Elective Choice Filling dates extended up to 7.7.26",
+                "date": "July 6, 2026",
+                "text": "Choice filling dates extended up to July 7, 2026.",
+                "metadata": {"category": "Academics", "department": None},
+            },
+            {
+                "_id": "oe-2026",
+                "title": "OE-II Choice Filling Notice with Syllabus for Session Jan- June 2026",
+                "date": "June 23, 2026",
+                "text": "Open elective choices for Jan-June 2026.",
+                "metadata": {"category": "Academics", "department": None, "semester": "Jan-June 2026"},
+            },
+            {
+                "_id": "oe-2027",
+                "title": "Open elective-II choice notice with Syllabus for session Jan-June 2027",
+                "date": "December 4, 2026",
+                "text": "Open elective choices for Jan-June 2027.",
+                "metadata": {"category": "Academics", "department": None, "semester": "Jan-June 2027"},
+            },
+        ]
+
+        linked = link_notice_versions(notices)
+
+        self.assertTrue(all(notice["version_status"] == "no_match" for notice in linked))
+        self.assertTrue(all(notice.get("review_status") != "needs_review" for notice in linked))
+
     def test_good_notice_is_saved_with_clean_text_and_hash(self):
         [result] = process_notices([make_notice()])
 

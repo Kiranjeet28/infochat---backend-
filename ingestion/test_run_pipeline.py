@@ -107,7 +107,7 @@ class RunPipelineOfflineTests(unittest.TestCase):
             def embed(self, _texts):
                 yield [0.0] * pipeline.EMBEDDING_DIMENSIONS
 
-        with patch.object(pipeline,"warm_up"), patch.object(
+        with patch.object(pipeline,"warm_up"), patch.object(pipeline,"bump_kb_version") as bump, patch.object(
             pipeline.RecursiveCharacterTextSplitter,
             "from_tiktoken_encoder",
             return_value=FakeSplitter(),
@@ -121,6 +121,7 @@ class RunPipelineOfflineTests(unittest.TestCase):
             )
 
         self.assertTrue(store.chunk_rows)
+        bump.assert_called_once_with(store.url, store.key)
 
     def test_full_fetches_through_empty_page_and_honors_cap(self):
         api=FakeAPI({1:[self.notice()],2:[]}); store=FakeStore()
@@ -191,6 +192,54 @@ class RunPipelineOfflineTests(unittest.TestCase):
         with patch.object(pipeline,"warm_up"), patch.object(pipeline,"bump_kb_version"), patch.object(pipeline.RecursiveCharacterTextSplitter,"from_tiktoken_encoder",return_value=FakeSplitter()):
             _,_=pipeline.run(api_url="https://api.example.test",store=store,session=api,processor=processed)
         self.assertIn(("superseded",("old","new")),store.writes)
+
+    def test_incremental_keeps_different_open_elective_sessions_separate(self):
+        stored = [
+            {
+                "notice_id": "extension-2026",
+                "title": "Notice of Open Elective Choice Filling dates extended up to 7.7.26",
+                "category": "Academics",
+                "department": None,
+                "published_at": "July 6, 2026",
+                "review_status": "needs_review",
+                "superseded_by": None,
+                "content_hash": "extension-hash",
+            },
+            {
+                "notice_id": "oe-2026",
+                "title": "OE-II Choice Filling Notice with Syllabus for Session Jan- June 2026",
+                "category": "Academics",
+                "department": None,
+                "semester": "Jan-June 2026",
+                "published_at": "June 23, 2026",
+                "review_status": "needs_review",
+                "superseded_by": None,
+                "content_hash": "oe-2026-hash",
+            },
+        ]
+        latest = self.notice("oe-2027", "oe-2027-hash")
+        latest.update(
+            title="Open elective-II choice notice with Syllabus for session Jan-June 2027",
+            text="The open elective choices and syllabus for the January-June 2027 session are available.",
+            category="Academics",
+            department=None,
+            metadata={"semester": "Jan-June 2027"},
+        )
+        api = FakeAPI({1: [latest], 2: []})
+        store = FakeStore(stored)
+
+        with patch.object(pipeline, "warm_up"):
+            _, summary = pipeline.run(
+                mode="incremental",
+                dry_run=True,
+                api_url="https://api.example.test",
+                store=store,
+                session=api,
+                processor=processed,
+            )
+
+        self.assertEqual(summary["needs_review"], {})
+        self.assertEqual(summary["new"], 1)
 
     def test_workflow_has_schedule_guard_and_structural_order(self):
         workflow=Path(__file__).parents[1]/".github/workflows/cascadeiq-ingest.yml"

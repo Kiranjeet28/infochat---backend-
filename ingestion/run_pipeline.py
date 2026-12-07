@@ -140,7 +140,7 @@ class RestStore:
         return response
 
     def known(self) -> list[dict[str, Any]]:
-        response = self.request("GET", "notices", params={"select":"notice_id,content_hash,title,category,department,published_at,review_status,superseded_by", "limit":10000})
+        response = self.request("GET", "notices", params={"select":"notice_id,content_hash,title,category,department,semester,published_at,review_status,superseded_by", "limit":10000})
         return response.json()
 
     def chunked_notice_ids(self) -> set[str]:
@@ -284,7 +284,8 @@ def run(*, mode: str = "incremental", dry_run: bool = False, max_pages: int | No
         candidates = []
         for row in known_rows:
             candidates.append({"_id": str(row["notice_id"]), "title": row.get("title") or "",
-                "metadata": {"category": row.get("category"), "department": row.get("department"), "date": row.get("published_at")},
+                "metadata": {"category": row.get("category"), "department": row.get("department"),
+                    "semester": row.get("semester"), "date": row.get("published_at")},
                 "text": "", "content_hash": row.get("content_hash"), "extraction_confidence": 1.0,
                 "version_status": "no_match", "_stored_candidate": True})
         for notice in processed:
@@ -339,6 +340,11 @@ def run(*, mode: str = "incremental", dry_run: bool = False, max_pages: int | No
             # Preserve a hand-set review decision for identical content.
             if notice_id not in chunked_notice_ids:
                 changed_notices.append((notice, False))
+                if (
+                    prior.get("review_status") != notice.get("review_status")
+                    or (notice.get("review_status") == "ok" and str(notice.get("text") or "").strip())
+                ):
+                    changed_ids.add(notice_id)
             continue
         if notice.get("content_hash") in existing_hashes:
             summary["unchanged"] += 1

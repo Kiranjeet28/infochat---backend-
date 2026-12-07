@@ -68,7 +68,7 @@ TOPIC_STOPWORDS = {
 }
 REPLACEMENT_CUE = re.compile(
     r"\b(?:revised|corrigendum|supersed(?:e|es|ed|ing)|in place of|replaces?|"
-    r"dates? extended|extension|re-opening|reopening|corrected)\b",
+    r"re-opening|reopening|corrected)\b",
     re.IGNORECASE,
 )
 
@@ -378,6 +378,25 @@ def _topic_tokens(title: str) -> set[str]:
     }
 
 
+def _notice_period_key(notice: dict) -> str | None:
+    metadata = notice.get("metadata") or {}
+    value = metadata.get("semester")
+    if not value:
+        source = "\n".join((notice.get("title") or "", notice.get("text") or ""))
+        match = SEMESTER_PATTERN.search(source)
+        value = match.group(0) if match else None
+    if not value:
+        return None
+
+    month_aliases = {
+        "january": "jan", "february": "feb", "march": "mar", "april": "apr",
+        "may": "may", "june": "jun", "july": "jul", "august": "aug",
+        "september": "sep", "october": "oct", "november": "nov", "december": "dec",
+    }
+    tokens = re.findall(r"[a-z]+|\d+", str(value).casefold())
+    return " ".join(month_aliases.get(token, token) for token in tokens)
+
+
 def link_notice_versions(notices: list[dict]) -> list[dict]:
     """Link only evidenced replacements; flag similar, unresolved notice pairs."""
     for notice in notices:
@@ -394,6 +413,10 @@ def link_notice_versions(notices: list[dict]) -> list[dict]:
             union = first_tokens | second_tokens
             topic_match = len(shared) >= 2 and bool(union) and len(shared) / len(union) >= 0.18
             if not topic_match:
+                continue
+            first_period = _notice_period_key(first)
+            second_period = _notice_period_key(second)
+            if first_period and second_period and first_period != second_period:
                 continue
 
             first_meta = first.get("metadata") or {}
