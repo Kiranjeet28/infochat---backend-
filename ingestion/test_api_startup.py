@@ -110,7 +110,11 @@ class ApiStartupTests(unittest.TestCase):
                 self.assertTrue(response.headers.get("X-Request-ID"))
 
     def test_cors_allows_configured_frontend_origin_and_exposes_request_id(self):
-        for origin in ("http://localhost:5173", "http://127.0.0.1:5173"):
+        for origin in (
+            "https://frontend-amber-nine-29.vercel.app",
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+        ):
             with self.subTest(origin=origin):
                 env_patch, model_patch, chain_patch = self._client()
                 with env_patch, model_patch, chain_patch, TestClient(api.app) as client:
@@ -120,8 +124,12 @@ class ApiStartupTests(unittest.TestCase):
                 self.assertEqual(response.headers["access-control-expose-headers"], "X-Request-ID")
                 self.assertTrue(response.headers["X-Request-ID"])
 
-    def test_cors_preflight_accepts_both_vite_origins(self):
-        for origin in ("http://127.0.0.1:5173", "http://localhost:5173"):
+    def test_cors_preflight_accepts_local_and_deployed_origins(self):
+        for origin in (
+            "https://frontend-amber-nine-29.vercel.app",
+            "http://127.0.0.1:5173",
+            "http://localhost:5173",
+        ):
             with self.subTest(origin=origin):
                 env_patch, model_patch, chain_patch = self._client()
                 headers = {
@@ -292,6 +300,7 @@ class ApiStartupTests(unittest.TestCase):
 class CorsConfigurationTests(unittest.TestCase):
     def test_defaults_are_exact_and_cors_is_outermost_with_explicit_policy(self):
         self.assertEqual(api._cors_allowed_origins(), [
+            "https://frontend-amber-nine-29.vercel.app",
             "http://127.0.0.1:5173", "http://localhost:5173",
             "http://127.0.0.1:3000", "http://localhost:3000",
         ])
