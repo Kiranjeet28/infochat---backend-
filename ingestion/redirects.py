@@ -40,9 +40,9 @@ _TIMETABLE = re.compile(
     re.IGNORECASE,
 )
 _LATEST_NOTICES = re.compile(
-    r"\b(?:latest\s+notice|last\s+notice|recent\s+notices?|new\s+notice|"
-    r"any\s+new\s+notice|recently\s+(?:released|published)|what(?:'s| is)\s+new|"
-    r"naya\s+notice)\b",
+    r"\b(?:latest\s+notices?|last\s+notices?|recent\s+notices?|new\s+notices?|"
+    r"any\s+new\s+notices?|recently\s+(?:released|published)|what(?:'s| is)\s+new|"
+    r"naya\s+notices?)\b",
     re.IGNORECASE,
 )
 LATEST_NOTICE_TOPICS = ("date sheet", "result", "fee", "exam")

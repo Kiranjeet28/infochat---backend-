@@ -284,6 +284,38 @@ def _notice_select(params: dict[str, str]) -> list[dict]:
     return rows
 
 
+def _parse_published_at(value: object) -> datetime | None:
+    if value is None:
+        return None
+    candidate = str(value).strip()
+    if not candidate:
+        return None
+    try:
+        parsed = datetime.fromisoformat(candidate.replace("Z", "+00:00"))
+    except ValueError:
+        parsed = None
+    if parsed is None:
+        for date_format in (
+            "%B %d, %Y", "%b %d, %Y", "%B %d %Y", "%b %d %Y",
+            "%d %B %Y", "%d %b %Y", "%Y-%m-%d", "%d/%m/%Y",
+            "%m/%d/%Y", "%d.%m.%Y", "%d-%m-%Y", "%d/%m/%y",
+            "%m/%d/%y", "%d.%m.%y", "%d-%m-%y",
+        ):
+            try:
+                parsed = datetime.strptime(candidate, date_format)
+                break
+            except ValueError:
+                continue
+    if parsed is not None and parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _published_at_sort_key(row: dict) -> tuple[bool, datetime]:
+    parsed = _parse_published_at(row.get("published_at"))
+    return parsed is not None, parsed or datetime.min.replace(tzinfo=timezone.utc)
+
+
 def _data_as_of() -> dict[str, str] | None:
     """Read freshness metadata with a short in-memory TTL; failures are fail-open."""
     global _data_as_of_cache, _data_as_of_cached_at
@@ -294,14 +326,19 @@ def _data_as_of() -> dict[str, str] | None:
     try:
         published = _notice_select({
             "select": "published_at", "review_status": "eq.ok", "superseded_by": "is.null",
-            "order": "published_at.desc.nullslast", "limit": "1",
+            "limit": "1000",
         })
         fetched = _notice_select({
             "select": "fetched_at", "order": "fetched_at.desc.nullslast", "limit": "1",
         })
         result: dict[str, str] = {}
-        if published and published[0].get("published_at"):
-            result["latest_notice_date"] = str(published[0]["published_at"])
+        dated_rows = [
+            (parsed, str(row["published_at"]))
+            for row in published
+            if row.get("published_at") and (parsed := _parse_published_at(row["published_at"])) is not None
+        ]
+        if dated_rows:
+            result["latest_notice_date"] = max(dated_rows, key=lambda item: item[0])[1]
         if fetched and fetched[0].get("fetched_at"):
             result["last_ingested_at"] = str(fetched[0]["fetched_at"])
         if not result:
@@ -320,8 +357,7 @@ def _latest_notice_rows(topic: str | None) -> list[dict]:
         "select": "title,published_at,source_url",
         "review_status": "eq.ok",
         "superseded_by": "is.null",
-        "order": "published_at.desc.nullslast",
-        "limit": "5",
+        "limit": "1000",
     }
     if topic:
         params["title"] = f"ilike.*{topic}*"
@@ -329,6 +365,7 @@ def _latest_notice_rows(topic: str | None) -> list[dict]:
     if topic and not rows:
         params.pop("title")
         rows = _notice_select(params)
+    rows.sort(key=_published_at_sort_key, reverse=True)
     return [
         {"title": str(row.get("title") or "Untitled notice"),
          "date": str(row["published_at"]) if row.get("published_at") else None,

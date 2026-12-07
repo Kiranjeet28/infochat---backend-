@@ -120,7 +120,7 @@ class ApiResponseTests(unittest.TestCase):
             patch.object(api, "cache_enabled", side_effect=AssertionError("cache was consulted")),
             patch.object(api, "build_answer_chain", side_effect=AssertionError("provider was called")),
         ):
-            response = api.ask(_request(), api.AskRequest(question="latest notice"))
+            response = api.ask(_request(), api.AskRequest(question="What are the latest notices?"))
         self.assertEqual(response.status, "latest_notices")
         self.assertEqual([notice.title for notice in response.notices], ["Newest", "Older"])
         self.assertEqual(response.notices[0].link, "https://example.test/new")
@@ -142,6 +142,38 @@ class ApiResponseTests(unittest.TestCase):
             notices = api._latest_notice_rows("fee")
         self.assertEqual([notice["title"] for notice in notices], ["Result published", "Older result"])
         self.assertNotIn("title", select.call_args_list[1].args[0])
+
+    def test_latest_notice_sort_uses_calendar_dates_not_text_order(self):
+        rows = [
+            {"title": "September notice", "published_at": "September 30, 2026",
+             "source_url": "https://example.test/september"},
+            {"title": "December notice", "published_at": "December 4, 2026",
+             "source_url": "https://example.test/december"},
+        ]
+        with patch.object(api, "_notice_select", return_value=rows) as select:
+            notices = api._latest_notice_rows(None)
+
+        self.assertEqual([notice["title"] for notice in notices], ["December notice", "September notice"])
+        self.assertNotIn("order", select.call_args.args[0])
+
+    def test_data_as_of_selects_newest_human_readable_date(self):
+        cached_value = api._data_as_of_cache
+        cached_at = api._data_as_of_cached_at
+        self.addCleanup(setattr, api, "_data_as_of_cache", cached_value)
+        self.addCleanup(setattr, api, "_data_as_of_cached_at", cached_at)
+        api._data_as_of_cache = None
+        api._data_as_of_cached_at = 0.0
+        with patch.object(api, "_notice_select", side_effect=[
+            [
+                {"published_at": "September 30, 2026"},
+                {"published_at": "December 4, 2026"},
+            ],
+            [{"fetched_at": "2026-12-07T01:09:53+00:00"}],
+        ]) as select:
+            freshness = api._data_as_of()
+
+        self.assertEqual(freshness["latest_notice_date"], "December 4, 2026")
+        self.assertNotIn("order", select.call_args_list[0].args[0])
 
     def test_data_as_of_fails_open_when_select_fails(self):
         api._data_as_of_cache = None
