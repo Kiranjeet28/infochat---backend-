@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from operator import itemgetter
 import re
 import unicodedata
@@ -30,6 +31,15 @@ from ingestion.langchain_retriever import NoticeRetriever
 from ingestion.prompt import NOTICE_ANSWER_PROMPT
 from ingestion.provider_config import ProviderRuntimeConfig
 from ingestion.redirects import REDIRECT_CALCULATOR, REDIRECT_TIMETABLE
+
+try:
+    INSTITUTION_TIMEZONE = ZoneInfo("Asia/Kolkata")
+except ZoneInfoNotFoundError:  # Windows installs may not include the IANA database.
+    INSTITUTION_TIMEZONE = timezone(timedelta(hours=5, minutes=30), name="Asia/Kolkata")
+
+
+def institution_today() -> date:
+    return datetime.now(INSTITUTION_TIMEZONE).date()
 
 
 def format_evidence(documents: Sequence[Document]) -> str:
@@ -225,10 +235,21 @@ _FUTURE_QUESTION = re.compile(
     re.IGNORECASE,
 )
 _ACADEMIC_SESSION_QUESTION = re.compile(
-    r"\b(?P<start>jan(?:uary)?|jul(?:y)?)\s*[-–—]\s*"
-    r"(?P<end>jun(?:e)?|dec(?:ember)?)\s*,?\s*(?P<year>20\d{2})\b",
+    r"\b(?P<start>jan(?:uary)?|jul(?:y)?)\s*(?:(?P<start_year>20\d{2})\s*)?"
+    r"(?:[-\u2013\u2014]|\bto\b)\s*(?P<end>jun(?:e)?|dec(?:ember)?)\.?"
+    r"\s*,?\s*(?P<year>20\d{2})?\b",
     re.IGNORECASE,
 )
+_FEE_QUESTION = re.compile(r"\b(?:exam(?:ination)?\s+fee|fee\s+(?:payment|stage|schedule)|fee\s+deadline)\b", re.IGNORECASE)
+_PAST_DEADLINE = re.compile(
+    r"\b(?:has\s+passed|have\s+passed|already\s+passed|(?<!not )(?<!yet )passed|past|expired|was\s+due)\b",
+    re.IGNORECASE,
+)
+_FUTURE_DEADLINE = re.compile(
+    r"\b(?:upcoming|future|remains\s+open|will\s+be\s+due|not\s+yet\s+due|not\s+(?:yet\s+)?passed|not\s+yet\s+expired)\b",
+    re.IGNORECASE,
+)
+_CURRENT_DEADLINE = re.compile(r"\b(?:due\s+today|today|currently\s+due|due\s+now)\b", re.IGNORECASE)
 
 
 def _date_values(text: str) -> set[date]:
@@ -282,10 +303,12 @@ def _answer_dates_supported(
     answer: str,
     documents: Sequence[Document],
     question: str = "",
+    current_date: date | None = None,
 ) -> bool:
     """Require each asserted answer date to occur in evidence it cites."""
+    current_date = current_date or date.today()
     future_year_requested = any(
-        int(year) > date.today().year for year in re.findall(r"\b20\d{2}\b", question)
+        int(year) > current_date.year for year in re.findall(r"\b20\d{2}\b", question)
     )
     future_official_schedule_question = bool(
         (_HOLIDAY_QUESTION.search(question) or _ACADEMIC_QUESTION.search(question))
@@ -308,7 +331,7 @@ def _answer_dates_supported(
             if _NEGATED_DATE_PREFIX.search(sentence[max(0, match.start() - 48) : match.start()]):
                 continue
             value = _date_values(match.group(0))
-            if future_official_schedule_question and value and min(value) < date.today():
+            if future_official_schedule_question and value and min(value) < current_date:
                 return False
             if not value or not any(
                 value & _date_values(
@@ -347,6 +370,39 @@ def _answer_dates_supported(
                     for document in cited_documents
                 ):
                     return False
+        if _FEE_QUESTION.search(question):
+            fee_dates = [match for pattern in _ANSWER_DATE_PATTERNS for match in pattern.finditer(sentence)]
+            fee_dates.extend(match for pattern in _YEARLESS_DATE_PATTERNS for match in pattern.finditer(sentence))
+            status_matches = [
+                (match.start(), kind)
+                for kind, pattern in (("past", _PAST_DEADLINE), ("future", _FUTURE_DEADLINE), ("current", _CURRENT_DEADLINE))
+                for match in pattern.finditer(sentence)
+            ]
+            for match in fee_dates:
+                nearby_statuses = sorted(
+                    (min(abs(position - match.end()), abs(position - match.start())), kind)
+                    for position, kind in status_matches
+                    if abs(position - match.end()) <= 36 or abs(position - match.start()) <= 36
+                )
+                if (
+                    len(nearby_statuses) > 1
+                    and nearby_statuses[0][0] == nearby_statuses[1][0]
+                    and nearby_statuses[0][1] != nearby_statuses[1][1]
+                ):
+                    return False
+                status = nearby_statuses[0][1] if nearby_statuses else None
+                has_year = bool(re.search(r"\b20\d{2}\b", match.group(0)))
+                if status and not has_year:
+                    return False
+                parsed = _date_values(match.group(0))
+                if parsed:
+                    deadline = min(parsed)
+                    if status == "past" and deadline >= current_date:
+                        return False
+                    if status == "future" and deadline <= current_date:
+                        return False
+                    if status == "current" and deadline != current_date:
+                        return False
     return True
 
 
@@ -379,7 +435,11 @@ def _validate_answer(values: dict[str, Any]) -> dict[str, Any]:
         }
     valid = bool(citations) and syntax_valid and all(
         1 <= number <= len(documents) for number in citations
-    ) and _answer_dates_supported(answer, documents, question)
+    ) and _answer_dates_supported(
+        answer, documents, question,
+        current_date=date.fromisoformat(values["current_date"])
+        if values.get("current_date") else None,
+    )
     return {
         "answer": answer if valid else FRIENDLY_INVALID_CITATION_MESSAGE,
         "sources": sources,
@@ -398,6 +458,7 @@ def _validate_generation(values: dict[str, Any]) -> dict[str, Any]:
             "documents": documents,
             "answer": generation.get("text", ""),
             "question": values.get("question", ""),
+            "current_date": values.get("current_date"),
         })
         if validated["status"] == "redirect":
             return {
@@ -491,8 +552,16 @@ def _official_source_fallback(question: str) -> dict[str, Any] | None:
     if _ACADEMIC_QUESTION.search(question):
         session_match = _ACADEMIC_SESSION_QUESTION.search(question)
         if session_match:
-            start = "Jan-June" if session_match.group("start").casefold().startswith("jan") else "July-December"
-            session = f"{start} {session_match.group('year')}"
+            start_key = session_match.group("start").casefold()
+            end_key = session_match.group("end").casefold()
+            year = session_match.group("year") or session_match.group("start_year")
+            expected_end = "jun" if start_key.startswith("jan") else "dec"
+            if not year or not end_key.startswith(expected_end):
+                session_match = None
+            else:
+                start = "Jan-June" if start_key.startswith("jan") else "July-December"
+                session = f"{start} {year}"
+        if session_match:
             answer = (
                 f"I could not find a published calendar for {session} in the available official calendars. "
                 "Check the academic-calendar index for updates."
@@ -531,7 +600,7 @@ def build_answer_chain(
     prepared = (
         {
             "question": itemgetter("question"),
-            "current_date": RunnableLambda(lambda _values: date.today().isoformat()),
+            "current_date": RunnableLambda(lambda _values: institution_today().isoformat()),
             "documents": itemgetter("question") | selected_retriever,
         }
         | RunnablePassthrough.assign(

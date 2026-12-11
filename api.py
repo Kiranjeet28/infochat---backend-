@@ -635,6 +635,19 @@ def ask(request: Request, body: AskRequest) -> AskResponse | JSONResponse:
 
         if plain_text_answers_enabled():
             answer = strip_markdown(answer)
+        fallback_links = []
+        if not citations_valid:
+            official_links = {
+                "https://www.gndec.ac.in/?q=node/23": "GNDEC academic-calendar index",
+                "https://gndec.ac.in/?q=holidays": "GNDEC holidays page",
+            }
+            seen_link_urls: set[str] = set()
+            for source in sources:
+                url = source.get("source_url")
+                label = official_links.get(url)
+                if label and url not in seen_link_urls:
+                    seen_link_urls.add(url)
+                    fallback_links.append({"label": label, "url": url})
         if status in {"not_found", "ai_unavailable"} and not _has_official_calendar_fallback(sources):
             answer = _noticeboard_guidance(answer, freshness)
 
@@ -676,6 +689,7 @@ def ask(request: Request, body: AskRequest) -> AskResponse | JSONResponse:
             status=status,
             sources_kind=sources_kind,
             cached=False,
+            links=fallback_links,
             data_as_of=freshness,
         )
     except Exception as error:

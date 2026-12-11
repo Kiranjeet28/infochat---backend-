@@ -21,7 +21,7 @@ from ingestion.gndec_sources import (
 )
 from ingestion.langchain_retriever import NoticeRetriever
 from ingestion.load_supabase import _notice_row
-from ingestion.run_pipeline import _stamp_indexed_at
+from ingestion.run_pipeline import _stamp_indexed_at, decide_review_status
 from ingestion.safe_fetch import FetchError
 
 
@@ -38,12 +38,16 @@ class FixtureResponse:
 
 
 class FixturePdfPage:
+    def __init__(self, text=PDF_TEXT):
+        self.text = text
+
     def extract_text(self):
-        return PDF_TEXT
+        return self.text
 
 
 class FixturePdf:
-    pages = [FixturePdfPage()]
+    def __init__(self, text=PDF_TEXT):
+        self.pages = [FixturePdfPage(text)]
 
     def __enter__(self):
         return self
@@ -361,6 +365,76 @@ class GndecSourceTests(unittest.TestCase):
             )
         self.assertEqual(result["sources"][0]["source_url"], ACADEMIC_CALENDAR_URL)
         self.assertNotRegex(result["answer"], r"\b\d{1,2}\s+[A-Za-z]+\s+20\d{2}\b")
+
+    def test_calendar_attachment_shape_extracts_and_indexes_named_session(self):
+        url = "https://www.gndec.ac.in/sites/default/files/AC%20jan-jun26.pdf"
+        page = b'''<main><h1>Academic Calender</h1><table>
+          <tr><td><a href="/sites/default/files/AC%20jan-jun26.pdf">Academic Calendar Jan-Jun 2026</a></td></tr>
+        </table></main>'''
+        with patch("ingestion.gndec_sources.safe_get", return_value=FixtureResponse(page)):
+            records, failures = scrape_gndec_sources()
+        self.assertEqual(failures, [])
+        record = next(item for item in records if item["url"] == url)
+        pdf_text = ("The Academic Calendar for Academic Session Jan-June, 2026 is as follows.\n"
+                    "Start of Semester 12th January,2026")
+        with patch("ingestion.extract_text.safe_get", return_value=FixtureResponse(b"mock pdf")), \
+             patch("ingestion.extract_text.pdfplumber.open", return_value=FixturePdf(pdf_text)):
+            extracted = extract_notice_text(record)
+        self.assertEqual(extracted["metadata"]["academic_session"], "Jan-June 2026")
+        self.assertTrue(extracted["metadata"]["calendar_events"])
+        review_status, review_reasons = decide_review_status(extracted)
+        self.assertEqual((review_status, review_reasons), ("ok", []))
+        extracted["review_status"] = review_status
+        _stamp_indexed_at([extracted])
+        row = _notice_row(extracted)
+        self.assertEqual(row["semester"], "Jan-June 2026")
+        self.assertIn("Start of Semester", row["text"])
+        self.assertIn("Source indexed at:", row["text"])
+        chain = build_answer_chain(
+            retriever=NoticeRetriever(),
+            answer_generator=lambda _prompt: {"text": "The semester starts on 12 January 2026 [1].", "status": "generated"},
+        )
+        with patch("ingestion.langchain_retriever.retrieve", return_value=[{
+            "chunk_id": "official-calendar", "notice_id": row["notice_id"],
+            "chunk_text": row["text"], "title": row["title"],
+            "semester": row["semester"], "source_url": row["source_url"],
+        }]):
+            result = chain.invoke({"question": "When does the Jan-Jun 2026 semester start?"})
+        self.assertEqual(result["status"], "answered")
+        self.assertEqual(result["sources"][0]["source_url"], url)
+
+    def test_exam_fee_stages_are_compared_independently_to_fixed_date(self):
+        evidence = Document(
+            page_content="Exam fee schedule: Stage 1 by 10 December 2026; Stage 2 by 20 December 2026. Amounts are as listed in this notice.",
+            metadata={"title": "Exam fee schedule"},
+        )
+        correct = _validate_answer({
+            "documents": [evidence],
+            "question": "What are the exam fee deadlines?",
+            "current_date": "2026-12-12",
+            "answer": "Stage 1, 10 December 2026, has passed; Stage 2, 20 December 2026, is upcoming [1].",
+        })
+        self.assertEqual(correct["status"], "answered")
+        incorrect = _validate_answer({
+            "documents": [evidence],
+            "question": "What are the exam fee deadlines?",
+            "current_date": "2026-12-12",
+            "answer": "Stage 1, 10 December 2026, has passed; Stage 2, 20 December 2026, has passed [1].",
+        })
+        self.assertEqual(incorrect["status"], "invalid_citation")
+
+    def test_fee_deadline_without_clear_year_cannot_be_called_passed(self):
+        evidence = Document(
+            page_content="Exam fee schedule: Stage 1 by 10 December; Stage 2 by 20 December.",
+            metadata={"title": "Exam fee schedule"},
+        )
+        result = _validate_answer({
+            "documents": [evidence],
+            "question": "What are the exam fee deadlines?",
+            "current_date": "2026-12-12",
+            "answer": "The 10 December deadline has passed [1].",
+        })
+        self.assertEqual(result["status"], "invalid_citation")
 
 
 if __name__ == "__main__":

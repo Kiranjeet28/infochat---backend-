@@ -72,7 +72,8 @@ REPLACEMENT_CUE = re.compile(
     re.IGNORECASE,
 )
 ACADEMIC_SESSION_PATTERN = re.compile(
-    r"\b(jan(?:uary)?|jul(?:y)?)\s*[-–—]\s*(jun(?:e)?|dec(?:ember)?)"
+    r"\b(jan(?:uary)?|jul(?:y)?)\s*(?:20\d{2}\s*)?"
+    r"(?:[-–—]|\bto\b)\s*(jun(?:e)?|dec(?:ember)?)\.?"
     r"\s*,?\s*(20\d{2})\b",
     re.IGNORECASE,
 )

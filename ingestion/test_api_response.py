@@ -218,6 +218,27 @@ class ApiResponseTests(unittest.TestCase):
         self.assertEqual(
             response.sources[0].source_url, "https://www.gndec.ac.in/?q=node/23"
         )
+        self.assertEqual(response.links, [{
+            "label": "GNDEC academic-calendar index",
+            "url": "https://www.gndec.ac.in/?q=node/23",
+        }])
+
+    def test_holiday_fallback_exposes_one_clickable_official_link(self):
+        response = self.call_api({
+            "answer": "This holiday information is not currently listed. Check the holidays page.",
+            "sources": [{
+                "notice_id": "gndec-holidays-page", "title": "GNDEC holidays page",
+                "source_url": "https://gndec.ac.in/?q=holidays",
+            }, {
+                "notice_id": "gndec-holidays-page", "title": "Duplicate link",
+                "source_url": "https://gndec.ac.in/?q=holidays",
+            }],
+            "status": "not_found_retrieval", "citations_valid": None,
+        })
+        self.assertEqual(response.sources_kind, "related")
+        self.assertEqual(response.links, [{
+            "label": "GNDEC holidays page", "url": "https://gndec.ac.in/?q=holidays",
+        }])
 
     def test_ai_unavailable_and_invalid_citation_keep_related_sources(self):
         for status in ("ai_unavailable", "invalid_citation"):

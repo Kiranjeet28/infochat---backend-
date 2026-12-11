@@ -24,8 +24,9 @@ _QUESTION_FILLER = re.compile(
     re.IGNORECASE,
 )
 _ACADEMIC_SESSION = re.compile(
-    r"\b(?P<start>jan(?:uary)?|jul(?:y)?)\s*[-–—]\s*"
-    r"(?P<end>jun(?:e)?|dec(?:ember)?)\s*,?\s*(?P<year>20\d{2})\b",
+    r"\b(?P<start>jan(?:uary)?|jul(?:y)?)\s*(?:(?P<start_year>20\d{2})\s*)?"
+    r"(?:[-\u2013\u2014]|\bto\b)\s*(?P<end>jun(?:e)?|dec(?:ember)?)\.?"
+    r"\s*,?\s*(?P<year>20\d{2})?\b",
     re.IGNORECASE,
 )
 _OFFICIAL_CALENDAR_OR_HOLIDAY = re.compile(
@@ -38,8 +39,10 @@ _ACADEMIC_OR_HOLIDAY_INTENT = re.compile(
     re.IGNORECASE,
 )
 _UNRESOLVED_NAMED_SESSION = re.compile(
+    r"\b(?:jan(?:uary)?|jul(?:y)?)\s*(?:[-\u2013\u2014]|\bto\b)\s*"
+    r"(?:jun(?:e)?|dec(?:ember)?)\.?\s*,?\s*20\d{2}\b|"
     r"\bsession\b[^.?!]{0,40}\b20\d{2}\b|"
-    r"\b20\d{2}\s*[-–/]\s*(?:20)?\d{2}\b[^.?!]{0,40}\bsession\b",
+    r"\b20\d{2}\s*[-\u2013/ ]\s*(?:20)?\d{2}\b[^.?!]{0,40}\bsession\b",
     re.IGNORECASE,
 )
 
@@ -60,7 +63,15 @@ def _calendar_search_query(query: str) -> tuple[str, str] | None:
     match = _ACADEMIC_SESSION.search(query)
     if not match:
         return None
-    start, year = match.group("start").casefold(), match.group("year")
+    start = match.group("start").casefold()
+    year = match.group("year") or match.group("start_year")
+    if not year:
+        return None
+    end = match.group("end").casefold()
+    if (start.startswith("jan") and not end.startswith("jun")) or (
+        start.startswith("jul") and not end.startswith("dec")
+    ):
+        return None
     session = "Jan-June" if start.startswith("jan") else "July-December"
     normalized_session = f"{session} {year}"
     return (

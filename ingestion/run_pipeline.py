@@ -71,7 +71,7 @@ def decide_review_status(notice: dict[str, Any], *, duplicate_hash: bool = False
     official_gndec_source = (notice.get("source") or {}).get("origin") == "gndec_official_page"
     if published is None and not official_gndec_source:
         reasons.append("published_at_invalid")
-    elif published > datetime.now(timezone.utc):
+    elif published is not None and published > datetime.now(timezone.utc):
         reasons.append("published_at_in_future")
     confidence = notice.get("extraction_confidence")
     # validate_notice emits a numeric 0.00–1.00 evidence score, not labels.
