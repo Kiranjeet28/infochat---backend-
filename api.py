@@ -65,6 +65,7 @@ _AUDIT_LOG_PATH = Path(__file__).resolve().parent / "logs" / "audit.log"
 _AUDIT_LOCK = Lock()
 _DEFAULT_CORS_ALLOWED_ORIGINS = (
     "https://frontend-amber-nine-29.vercel.app",
+    "https://info-chat-web-interface.vercel.app",
     "http://127.0.0.1:5173",
     "http://localhost:5173",
     "http://127.0.0.1:3000",

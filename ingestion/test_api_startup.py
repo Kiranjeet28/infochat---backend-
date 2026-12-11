@@ -112,6 +112,7 @@ class ApiStartupTests(unittest.TestCase):
     def test_cors_allows_configured_frontend_origin_and_exposes_request_id(self):
         for origin in (
             "https://frontend-amber-nine-29.vercel.app",
+            "https://info-chat-web-interface.vercel.app",
             "http://localhost:5173",
             "http://127.0.0.1:5173",
         ):
@@ -127,6 +128,7 @@ class ApiStartupTests(unittest.TestCase):
     def test_cors_preflight_accepts_local_and_deployed_origins(self):
         for origin in (
             "https://frontend-amber-nine-29.vercel.app",
+            "https://info-chat-web-interface.vercel.app",
             "http://127.0.0.1:5173",
             "http://localhost:5173",
         ):
@@ -301,6 +303,7 @@ class CorsConfigurationTests(unittest.TestCase):
     def test_defaults_are_exact_and_cors_is_outermost_with_explicit_policy(self):
         self.assertEqual(api._cors_allowed_origins(), [
             "https://frontend-amber-nine-29.vercel.app",
+            "https://info-chat-web-interface.vercel.app",
             "http://127.0.0.1:5173", "http://localhost:5173",
             "http://127.0.0.1:3000", "http://localhost:3000",
         ])
