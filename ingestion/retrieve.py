@@ -53,7 +53,12 @@ def _normalize_keyword_query(question: str) -> str:
     query = re.sub(r"\bESE\b", "end semester examination", query, flags=re.IGNORECASE)
     query = re.sub(r"\bexams?\b", "examination", query, flags=re.IGNORECASE)
     query = re.sub(r"\bexaminations\b", "examination", query, flags=re.IGNORECASE)
-    query = re.sub(r"\bschedule\b", "date sheet", query, flags=re.IGNORECASE)
+    if not re.search(
+        r"\b(?:exam(?:ination)?\s+form|exam(?:ination)?)\s+schedule\b",
+        query,
+        re.IGNORECASE,
+    ):
+        query = re.sub(r"\bschedule\b", "date sheet", query, flags=re.IGNORECASE)
     query = _KEYWORD_FILLER.sub(" ", query)
     query = re.sub(r"[^\w\s]", " ", query)
     return re.sub(r"\s+", " ", query).strip()

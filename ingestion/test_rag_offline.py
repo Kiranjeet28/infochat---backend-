@@ -444,6 +444,10 @@ class RetrievalAndRoutingTests(unittest.TestCase):
     def test_institution_aliases_normalize_only_keyword_queries(self):
         expected = "final date sheet"
         self.assertEqual(_normalize_keyword_query("GNDEC final date sheet"), expected)
+        self.assertIn(
+            "examination form schedule",
+            _normalize_keyword_query("Examination Form Schedule for Reappear Nov-2026"),
+        )
         self.assertEqual(
             _normalize_keyword_query("Guru Nanak Dev Engineering College, Ludhiana final date sheet"),
             expected,

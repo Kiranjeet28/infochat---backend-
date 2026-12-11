@@ -87,6 +87,28 @@ class ApiResponseTests(unittest.TestCase):
         })
         self.assertEqual(response.answer, "Second [1], then first [2], and second again [1].")
 
+    def test_exam_answer_keeps_direct_link_and_nov_notice_card(self):
+        url = "https://academics.gndec.ac.in/datesheet/"
+        notice_url = (
+            "https://erp.gndec.ac.in/noticeboard/"
+            "final-date-sheet-for-end-semester-examinations-nov-2026"
+        )
+        with patch.object(api, "_data_as_of", return_value=None):
+            response = self.call_api({
+                "answer": f"The final date sheet is available at {url} [1].",
+                "sources": [{
+                    "notice_id": "nov-final-date-sheet",
+                    "title": "Final date sheet for End Semester Examinations Nov-2026",
+                    "published_at": "2026-12-02",
+                    "source_url": notice_url,
+                }],
+                "status": "answered", "citations_valid": True,
+            })
+        self.assertIn(url, response.answer)
+        self.assertEqual(response.sources[0].title, "Final date sheet for End Semester Examinations Nov-2026")
+        self.assertEqual(response.sources[0].published_at, "2026-12-02")
+        self.assertEqual(response.sources[0].source_url, notice_url)
+
     def test_renumber_citations_handles_groups_and_ranges(self):
         from ingestion.answer_chain import renumber_citations
 

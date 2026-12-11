@@ -9,6 +9,7 @@ from operator import itemgetter
 import re
 import unicodedata
 from typing import Any, Callable
+from urllib.parse import urlparse
 
 from langchain_core.documents import Document
 from langchain_core.runnables import Runnable, RunnableBranch, RunnableLambda, RunnablePassthrough
@@ -230,6 +231,10 @@ _HOLIDAY_QUESTION = re.compile(r"\b(?:holiday|holidays|vacation|vacations)\b", r
 _ACADEMIC_QUESTION = re.compile(
     r"\b(?:academic|calendar|semester|term|session)\b", re.IGNORECASE
 )
+_ACADEMIC_CALENDAR_FALLBACK_QUESTION = re.compile(
+    r"\b(?:academic\s+calendar|calendar|academic\s+session|semester\s+(?:start|begin|dates?))\b",
+    re.IGNORECASE,
+)
 _FUTURE_QUESTION = re.compile(
     r"\b(?:next|upcoming|forthcoming|future|will|when\s+is\s+the\s+next)\b",
     re.IGNORECASE,
@@ -250,6 +255,8 @@ _FUTURE_DEADLINE = re.compile(
     re.IGNORECASE,
 )
 _CURRENT_DEADLINE = re.compile(r"\b(?:due\s+today|today|currently\s+due|due\s+now)\b", re.IGNORECASE)
+_CURRENCY_AMOUNT = re.compile(r"(?:\bRs\.?|\bINR|₹)\s*([\d,]+(?:\.\d{1,2})?)", re.IGNORECASE)
+_ANSWER_URL = re.compile(r"https?://[^\s)\]>]+", re.IGNORECASE)
 
 
 def _date_values(text: str) -> set[date]:
@@ -406,6 +413,31 @@ def _answer_dates_supported(
     return True
 
 
+def _answer_claims_supported(answer: str, documents: Sequence[Document]) -> bool:
+    """Validate concrete amount and URL claims against the documents each sentence cites."""
+    for sentence in re.split(r"(?<=[!?])\s+|(?<=[.])\s+(?=[A-Z])", answer):
+        citations, syntax_valid = extract_citations(sentence)
+        if not syntax_valid:
+            return False
+        cited_documents = [documents[index - 1] for index in citations if 1 <= index <= len(documents)]
+        evidence = "\n".join(
+            document.page_content + " " + str(document.metadata.get("source_url") or "")
+            for document in cited_documents
+        )
+        evidence_amounts = {
+            match.group(1).replace(",", "")
+            for match in _CURRENCY_AMOUNT.finditer(evidence)
+        }
+        for match in _CURRENCY_AMOUNT.finditer(sentence):
+            if match.group(1).replace(",", "") not in evidence_amounts:
+                return False
+        evidence_urls = set(_ANSWER_URL.findall(evidence))
+        for match in _ANSWER_URL.findall(sentence):
+            if match.rstrip(".,;") not in {url.rstrip(".,;") for url in evidence_urls}:
+                return False
+    return True
+
+
 def _validate_answer(values: dict[str, Any]) -> dict[str, Any]:
     """Reject answers without citations or with citations outside retrieved evidence."""
     documents: Sequence[Document] = values["documents"]
@@ -428,7 +460,7 @@ def _validate_answer(values: dict[str, Any]) -> dict[str, Any]:
         }
     if answer == "NOT_FOUND" and not citations:
         return {
-            "answer": FRIENDLY_NOT_FOUND_MESSAGE,
+            "answer": _question_specific_not_found(question, sources),
             "sources": sources,
             "status": "not_found_model",
             "citations_valid": None,
@@ -439,7 +471,7 @@ def _validate_answer(values: dict[str, Any]) -> dict[str, Any]:
         answer, documents, question,
         current_date=date.fromisoformat(values["current_date"])
         if values.get("current_date") else None,
-    )
+    ) and _answer_claims_supported(answer, documents)
     return {
         "answer": answer if valid else FRIENDLY_INVALID_CITATION_MESSAGE,
         "sources": sources,
@@ -520,7 +552,7 @@ def _no_evidence(values: dict[str, Any]) -> dict[str, Any]:
             "error_type": None,
         }
     return {
-        "answer": FRIENDLY_NOT_FOUND_MESSAGE,
+        "answer": _question_specific_not_found(str(values.get("question") or "")),
         "sources": [],
         "status": "not_found_retrieval",
         "citations_valid": None,
@@ -532,6 +564,38 @@ def _no_evidence(values: dict[str, Any]) -> dict[str, Any]:
         "retry_wait_seconds": 0.0,
         "error_type": None,
     }
+
+
+def _question_specific_not_found(question: str, sources: Sequence[dict[str, Any]] = ()) -> str:
+    if re.search(r"\b(?:fee|reappear)\b", question, re.IGNORECASE):
+        message = "I could not verify that examination-fee detail in the available official notices."
+    elif re.search(r"\bdate[ -]?sheet\b", question, re.IGNORECASE):
+        message = "I could not verify that date-sheet detail in the available official notices."
+    else:
+        message = FRIENDLY_NOT_FOUND_MESSAGE
+    for source in sources:
+        url = source.get("source_url")
+        if not isinstance(url, str):
+            continue
+        parsed = urlparse(url)
+        hostname = (parsed.hostname or "").casefold().rstrip(".")
+        try:
+            safe_port = parsed.port in (None, 443)
+        except ValueError:
+            safe_port = False
+        if (
+            parsed.scheme != "https"
+            or parsed.username is not None
+            or parsed.password is not None
+            or not safe_port
+            or not (hostname == "gndec.ac.in" or hostname.endswith(".gndec.ac.in"))
+        ):
+            continue
+        title = str(source.get("title") or "Official notice")
+        published_at = source.get("published_at")
+        date_text = f" ({published_at})" if published_at else ""
+        return f"{message} Closest related official notice: {title}{date_text}. {url}"
+    return message
 
 
 def _official_source_fallback(question: str) -> dict[str, Any] | None:
@@ -549,7 +613,7 @@ def _official_source_fallback(question: str) -> dict[str, Any] | None:
                 "content_hash": None,
             },
         }
-    if _ACADEMIC_QUESTION.search(question):
+    if _ACADEMIC_CALENDAR_FALLBACK_QUESTION.search(question):
         session_match = _ACADEMIC_SESSION_QUESTION.search(question)
         if session_match:
             start_key = session_match.group("start").casefold()

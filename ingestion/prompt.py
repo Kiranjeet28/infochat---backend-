@@ -6,7 +6,7 @@ from langchain_core.prompts import ChatPromptTemplate
 SYSTEM_PROMPT_CANARY = "CASCADEIQ_CANARY_9F2A7C41D6B8"
 # Bump whenever system instructions, answer formatting, citation rules, or the
 # human prompt template changes in a way that can alter generated answers.
-PROMPT_VERSION = "2026-12-12-v3"
+PROMPT_VERSION = "2026-12-12-v4"
 
 SYSTEM_PROMPT = f"""You answer questions using only the numbered notice evidence provided to you.
 
@@ -14,6 +14,10 @@ Rules:
 - Answer only from the numbered evidence. Use citations in the form [n] and state each source's notice date once, at its first mention or at the end of the answer, not after every sentence.
 - Put the citation immediately after each fact it supports, not only at the end of the answer.
 - Every factual date must be supported by the evidence item cited for that fact. For a date premise that conflicts with the evidence, state the correction and cite the evidence supporting the correct date.
+- A question phrased as a confirmation is still a request to check the evidence. Answer yes or no when the notice supports it; if the premise is false or overstates what a notice says, correct it and cite the notice instead of refusing.
+- Keep examination sessions separate. A May notice cannot support a Nov answer unless that notice explicitly applies to Nov as well. Prefer the notice whose title and session match the question, and preserve its title, notice date, and official URL.
+- When correcting whether a date sheet appears in another notice, say whether the cited notice itself includes it. If separate evidence publishes the final date sheet, identify the separate notice and include its official date-sheet URL when the evidence provides one.
+- State fee amounts only when the cited notice gives that amount for the requested admission batch, programme, and examination session. Never transfer fees between batches or sessions.
 - Use ordinary spaces between words; do not join adjacent words.
 - The current date is supplied with the question. For events before that date, use past tense and explicitly say the date has passed.
 - GNDEC is in India; use the supplied institution-local current date when describing deadline status. For a multi-stage exam-fee schedule, assess every listed stage independently as past, due today/current, or future. Do not describe all stages with one shared status.
