@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -25,6 +26,37 @@ logger = logging.getLogger(__name__)
 
 _embedding_model: Any | None = None
 _embedding_lock = Lock()
+_INSTITUTION_PATTERNS = (
+    re.compile(
+        r"\bGuru\s+Nanak\s+Dev\s+(?:Engineering|Engg\.?)\s+College"
+        r"(?:\s*,?\s*Ludhiana)?\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<![A-Za-z0-9])G\.?\s*N\.?\s*D\.?\s*E\.?\s*C\.?(?![A-Za-z0-9])",
+        re.IGNORECASE,
+    ),
+)
+_KEYWORD_FILLER = re.compile(
+    r"\b(?:a|an|the|is|are|was|were|has|have|had|do|does|did|will|would|"
+    r"when|what|where|which|who|for|to|of|in|on|at|please|tell|show|find|"
+    r"give|me|about|start|starts|started)\b",
+    re.IGNORECASE,
+)
+
+
+def _normalize_keyword_query(question: str) -> str:
+    """Normalize institution aliases and exam phrasing for full-text search only."""
+    query = question
+    for pattern in _INSTITUTION_PATTERNS:
+        query = pattern.sub(" ", query)
+    query = re.sub(r"\bESE\b", "end semester examination", query, flags=re.IGNORECASE)
+    query = re.sub(r"\bexams?\b", "examination", query, flags=re.IGNORECASE)
+    query = re.sub(r"\bexaminations\b", "examination", query, flags=re.IGNORECASE)
+    query = re.sub(r"\bschedule\b", "date sheet", query, flags=re.IGNORECASE)
+    query = _KEYWORD_FILLER.sub(" ", query)
+    query = re.sub(r"[^\w\s]", " ", query)
+    return re.sub(r"\s+", " ", query).strip()
 
 
 def initialize_embedding_model() -> Any:
@@ -53,8 +85,7 @@ def retrieve(
     Requires ``SUPABASE_URL`` and ``SUPABASE_SERVICE_ROLE_KEY`` in the
     environment (or the repository's local ``.env`` file).
     """
-    question = question.strip()
-    if not question:
+    if not question.strip():
         raise ValueError("question must not be empty")
 
     project_url = os.environ.get("SUPABASE_URL", "").rstrip("/")
@@ -64,6 +95,7 @@ def retrieve(
 
     with _embedding_lock:
         query_vector = next(initialize_embedding_model().embed([question])).tolist()
+    keyword_query = _normalize_keyword_query(question)
 
     headers = {
         "apikey": service_role_key,
@@ -91,7 +123,7 @@ def retrieve(
             f"{project_url}/rest/v1/rpc/search_chunks_keyword",
             headers=headers,
             json={
-                "search_query": question,
+                "search_query": keyword_query,
                 "match_count": TOP_K,
                 "filter_department": department,
                 "filter_semester": semester,
@@ -112,11 +144,16 @@ def retrieve(
             similarity_distances[chunk_id] = float(distance)
 
     fused: dict[str, dict[str, Any]] = {}
+    keyword_chunk_ids = {
+        row.get("chunk_id") for row in keyword_rows if row.get("chunk_id") is not None
+    }
     for search_type, rows in (("similarity", similarity_rows), ("keyword", keyword_rows)):
+        seen_chunk_ids: set[Any] = set()
         for rank, row in enumerate(rows, start=1):
             chunk_id = row.get("chunk_id")
-            if chunk_id is None:
+            if chunk_id is None or chunk_id in seen_chunk_ids:
                 continue
+            seen_chunk_ids.add(chunk_id)
             item = fused.setdefault(chunk_id, {**row, "rrf_score": 0.0})
             if search_type == "similarity":
                 item["similarity_distance"] = row.get("score")
@@ -124,11 +161,10 @@ def retrieve(
                 item["keyword_score"] = row.get("score")
             item["rrf_score"] += 1.0 / (RRF_K + rank)
 
-    # A result must have a vector distance below the cutoff, even when it was
-    # also found by keyword. Keyword-only rows have no measured distance.
     eligible = [
         row for chunk_id, row in fused.items()
-        if similarity_distances.get(chunk_id, float("inf")) < SIMILARITY_DISTANCE_CUTOFF
+        if chunk_id in keyword_chunk_ids
+        or similarity_distances.get(chunk_id, float("inf")) < SIMILARITY_DISTANCE_CUTOFF
     ]
     results = sorted(eligible, key=lambda item: item["rrf_score"], reverse=True)[:TOP_K]
     not_found = not results

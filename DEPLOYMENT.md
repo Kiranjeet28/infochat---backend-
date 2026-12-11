@@ -17,7 +17,7 @@ Nothing in this repo publishes anything by itself; every step below is yours to 
 |---|---|---|
 | `GROQ_API_KEY` | backend, secret | model provider |
 | `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` | backend, secret | database, cache, feedback |
-| `CORS_ALLOWED_ORIGINS` | backend | exact frontend origin(s), comma separated, https |
+| `CORS_ALLOWED_ORIGINS` | backend | exact frontend origin(s), comma separated, https; configured as `https://frontend-amber-nine-29.vercel.app` in `render.yaml` |
 | `TRUST_PROXY_HEADERS` | backend | `1` behind the host's proxy so limits see the real client |
 | `RATE_LIMIT_PER_MINUTE`, `RATE_LIMIT_PER_DAY` | backend | per client (10 / 80) |
 | `GLOBAL_DAILY_MODEL_CALLS` | backend | real model calls per IST day; set from your Groq limit |
@@ -37,7 +37,7 @@ The full list with defaults is in `.env.example`. Never put a real value there.
 
 1. Run `ingestion/feedback_table.sql` in the Supabase SQL editor (otherwise `/api/feedback` answers 503). Confirm `cache_tables.sql` was applied earlier.
 2. Create the backend service from the `Dockerfile` (or `render.yaml`). Set the secret variables in the dashboard. Leave auto-deploy off.
-3. Set `CORS_ALLOWED_ORIGINS` to the exact deployed frontend origin (scheme and host, no trailing slash, no wildcard).
+3. Keep `CORS_ALLOWED_ORIGINS` set to the exact deployed frontend origin (currently `https://frontend-amber-nine-29.vercel.app`; scheme and host, no trailing slash, no wildcard).
 4. Set `TRUST_PROXY_HEADERS=1` and `GLOBAL_DAILY_MODEL_CALLS` from your Groq daily limit.
 5. Health check path `/health`. Wait until it returns `{"status":"ok"}`.
 6. Deploy the frontend with the backend URL; use https only for both.

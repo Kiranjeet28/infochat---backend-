@@ -155,6 +155,7 @@ class ApiLimitTests(unittest.TestCase):
         stack.enter_context(patch.dict(os.environ, environment))
         stack.enter_context(patch.object(api, "cache_enabled", return_value=cache))
         stack.enter_context(patch.object(api, "read_kb_version", return_value="1"))
+        stack.enter_context(patch.object(api, "_data_as_of", return_value={"latest_notice_date": "2026-09-02"}))
         stack.enter_context(patch.object(api, "verify_cached_sources", return_value=True))
         stack.enter_context(patch.object(api, "initialize_embedding_model", return_value=object()))
         stack.enter_context(patch.object(api, "require_enabled_provider_config", return_value=object()))

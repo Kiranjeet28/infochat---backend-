@@ -88,6 +88,7 @@ class ApiCacheSafetyTests(unittest.TestCase):
                                         "SUPABASE_SERVICE_ROLE_KEY": "fake-secret-never-logged"}),
                 patch.object(api, "cache_enabled", return_value=True),
                 patch.object(api, "read_kb_version", return_value="1"),
+                patch.object(api, "_data_as_of", return_value={"latest_notice_date": "2026-11-04"}),
                 patch.object(api, "verify_cached_sources", return_value=True),
                 patch.object(api, "initialize_embedding_model", return_value=object()),
                 patch.object(api, "require_enabled_provider_config", return_value=object()),
@@ -136,17 +137,18 @@ class ApiCacheSafetyTests(unittest.TestCase):
         old_store = api._cache_store
         api._cache_store = self.Store()
         try:
-            with (
-                patch.dict(os.environ, {"CACHE_ENABLED": "false"}),
-                patch.object(api, "_answer_chain", self.Chain()),
-                patch.object(api, "require_enabled_provider_config", return_value=object()),
-                patch.object(api, "initialize_embedding_model", return_value=object()),
-                TestClient(api.app) as client,
-            ):
-                response = client.post("/api/ask", json={"question": unique_question})
+            with self.assertLogs(api.logger, level="INFO") as captured:
+                with (
+                    patch.dict(os.environ, {"CACHE_ENABLED": "false"}),
+                    patch.object(api, "_answer_chain", self.Chain()),
+                    patch.object(api, "require_enabled_provider_config", return_value=object()),
+                    patch.object(api, "initialize_embedding_model", return_value=object()),
+                    patch.object(api, "_data_as_of", return_value={"latest_notice_date": "2026-11-04"}),
+                    TestClient(api.app) as client,
+                ):
+                    response = client.post("/api/ask", json={"question": unique_question})
             self.assertEqual(response.status_code, 200)
-            log_text = (ROOT / "logs" / "api.log").read_text(encoding="utf-8")
-            self.assertNotIn(unique_question, log_text)
+            self.assertNotIn(unique_question, "\n".join(captured.output))
         finally:
             api._cache_store = old_store
 
