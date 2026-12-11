@@ -40,6 +40,17 @@ class ValidatorTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertTrue(any("1 of 3 cases are unverified" in warning for warning in warnings))
 
+    def test_calendar_regressions_are_verified_against_official_sources(self):
+        golden_path = Path(__file__).parent / "golden" / "golden_set.json"
+        payload = json.loads(golden_path.read_text(encoding="utf-8"))
+        calendar_cases = [
+            item for item in payload
+            if item["id"].startswith("gndec_calendar_")
+        ]
+        self.assertEqual(len(calendar_cases), 4)
+        self.assertTrue(all(item.get("verified") is True for item in calendar_cases))
+        self.assertTrue(all("gndec.ac.in/sites/default/files/" in item["notes"] for item in calendar_cases))
+
 
 class SummaryTests(unittest.TestCase):
     def test_counts_and_metrics_are_split_and_a_missing_flag_counts_as_verified(self):

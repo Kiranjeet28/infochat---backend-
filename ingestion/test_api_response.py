@@ -97,7 +97,7 @@ class ApiResponseTests(unittest.TestCase):
 
     def test_not_found_returns_related_sources(self):
         response = self.call_api({
-            "answer": "The available notices do not establish this.",
+            "answer": "I could not find a supporting source in the material retrieved.",
             "sources": [self.source("related")],
             "status": "not_found",
             "citations_valid": None,
@@ -183,7 +183,7 @@ class ApiResponseTests(unittest.TestCase):
     def test_not_found_includes_latest_noticeboard_guidance(self):
         with patch.object(api, "_data_as_of", return_value={"latest_notice_date": "2026-11-05"}):
             response = self.call_api({
-                "answer": "The available notices do not establish this.",
+                "answer": "I could not find a supporting source in the material retrieved.",
                 "sources": [], "status": "not_found", "citations_valid": None,
             })
         self.assertIn(

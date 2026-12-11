@@ -73,6 +73,10 @@ class RunPipelineOfflineTests(unittest.TestCase):
         patcher = patch("ingestion.safe_fetch._getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 0))])
         patcher.start()
         self.addCleanup(patcher.stop)
+        self.calendar_loader = pipeline.official_academic_calendars
+        calendars = patch.object(pipeline, "official_academic_calendars", return_value=[])
+        calendars.start()
+        self.addCleanup(calendars.stop)
 
     def test_supabase_http_error_logs_status_and_code_without_response_body(self):
         response = pipeline.requests.Response()
@@ -133,6 +137,30 @@ class RunPipelineOfflineTests(unittest.TestCase):
         with patch.object(pipeline,"warm_up"), patch.object(pipeline,"bump_kb_version"), patch.object(pipeline.RecursiveCharacterTextSplitter,"from_tiktoken_encoder",return_value=FakeSplitter()):
             _, summary=pipeline.run(mode="full",max_pages=3,api_url="https://api.example.test",store=store,session=api,processor=processed,embedder_factory=FakeEmbedder)
         self.assertEqual(api.calls,[1,2]); self.assertTrue(summary["fetched"])
+
+    def test_curated_official_calendars_enter_the_normal_ingestion_path(self):
+        api = FakeAPI({1: []})
+        store = FakeStore()
+        processed_titles = []
+
+        def capture(items):
+            processed_titles.extend(item["title"] for item in items)
+            return processed(items)
+
+        with patch.object(pipeline, "official_academic_calendars", side_effect=self.calendar_loader), \
+                patch.object(pipeline, "warm_up"):
+            _, summary = pipeline.run(
+                mode="full",
+                max_pages=1,
+                api_url="https://api.example.test",
+                store=store,
+                session=api,
+                processor=capture,
+            )
+
+        self.assertEqual(summary["fetched"], 2)
+        self.assertEqual(len(processed_titles), 2)
+        self.assertTrue(all("Academic Calendar" in title for title in processed_titles))
 
     def test_chunk_rows_match_supabase_schema(self):
         notice = self.notice()

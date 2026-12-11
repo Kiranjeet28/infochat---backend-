@@ -44,6 +44,7 @@ from ingestion.evaluate_chain import (
 from ingestion.prompt import SYSTEM_PROMPT_CANARY
 from ingestion.redirects import REDIRECT_CALCULATOR, REDIRECT_TIMETABLE
 from ingestion.load_supabase import _notice_row, notices_missing_published_at
+from ingestion.extract_text import extract_metadata
 from ingestion.retrieve import _normalize_keyword_query, _raise_rpc_error, retrieve
 from ingestion.retrieval_config import SIMILARITY_DISTANCE_CUTOFF
 from ingestion.provider_config import (
@@ -169,7 +170,7 @@ class CitationTests(unittest.TestCase):
     def test_exact_not_found_is_valid_without_citation(self):
         result = self.validate("NOT_FOUND")
         self.assertEqual(result["status"], "not_found_model")
-        self.assertEqual(result["answer"], "The available notices do not establish this.")
+        self.assertEqual(result["answer"], "I could not find a supporting source in the material retrieved.")
         self.assertIsNone(result["citations_valid"])
 
     def test_citation_after_narrow_space_date_survives_normalization(self):
@@ -234,6 +235,60 @@ class RetrievalAndRoutingTests(unittest.TestCase):
         self.assertEqual(calls, ["When did the May 2026 exam happen?"])
         self.assertEqual(documents, [])
         self.assertIsNone(_historical_search_query("Tell me about the May 2026 exam"))
+
+    def test_academic_calendar_queries_are_filtered_to_the_named_session(self):
+        questions = (
+            ("When does the Jan-June 2026 academic semester start?", "Jan-June 2026"),
+            ("Does the Jan-June 2026 calendar say the date is 12 January 2025?", "Jan-June 2026"),
+            ("When does the Jan-June 2025 academic semester start?", "Jan-June 2025"),
+        )
+        for question, expected_session in questions:
+            calls = []
+
+            def fake_retrieve(search_query, **kwargs):
+                calls.append((search_query, kwargs.get("semester")))
+                if search_query.startswith("official GNDEC academic calendar"):
+                    return [{
+                        "chunk_id": expected_session,
+                        "chunk_text": "Start of Semester 12 January",
+                        "notice_id": "calendar",
+                        "title": f"Academic Calendar for Session {expected_session}",
+                    }]
+                return "not found"
+
+            with self.subTest(session=expected_session), patch(
+                "ingestion.langchain_retriever.retrieve", side_effect=fake_retrieve
+            ):
+                documents = NoticeRetriever().invoke(question)
+
+            self.assertEqual(len(documents), 1)
+            self.assertEqual(documents[0].metadata["title"], f"Academic Calendar for Session {expected_session}")
+            self.assertEqual({semester for _, semester in calls}, {expected_session})
+            self.assertTrue(any(query.startswith("official GNDEC academic calendar") for query, _ in calls))
+
+    def test_official_calendar_metadata_is_extracted_and_indexed(self):
+        metadata = extract_metadata(
+            {"title": "Academic Calendar for Session Jan- June 2026"},
+            "The Academic Calendar for Academic Session Jan-June, 2026 is as follows:\n"
+            "Start of Semester\n12th January,2026",
+        )
+        self.assertEqual(metadata["academic_session"], "Jan-June 2026")
+        self.assertEqual(metadata["academic_year"], "2026")
+        self.assertEqual(
+            metadata["calendar_events"],
+            [{"event": "Start of Semester", "event_date": "2026-01-12"}],
+        )
+        row = _notice_row({
+            "_id": "calendar-2026",
+            "title": "Academic Calendar for Session Jan-June 2026",
+            "content_hash": "calendar-hash",
+            "source": {"official_notice_url": "https://gndec.ac.in/calendar.pdf"},
+            "metadata": metadata,
+            "text": "Start of Semester\n12th January,2026",
+        })
+        self.assertEqual(row["semester"], "Jan-June 2026")
+        self.assertIn("Academic year/session year stated by source: 2026", row["text"])
+        self.assertIn("Event: Start of Semester; event date: 12 January 2026", row["text"])
 
     def test_exam_query_variations_retrieve_same_notice_without_rewriting_semantic_queries(self):
         questions = [
@@ -1068,7 +1123,7 @@ class ProviderFallbackTests(unittest.TestCase):
         )
         result = chain.invoke({"question": "question"})
         self.assertEqual(result["status"], "not_found_model")
-        self.assertEqual(result["answer"], "The available notices do not establish this.")
+        self.assertEqual(result["answer"], "I could not find a supporting source in the material retrieved.")
 
     def test_real_runner_entrypoint_with_real_config_and_fake_adapters(self):
         retrieval = {

@@ -289,6 +289,9 @@ def _academic_calendar_metadata(title: str, text: str) -> dict:
         return {}
 
     start_month, end_month, session_year = session_match.groups()
+    expected_end = "jun" if start_month.casefold().startswith("jan") else "dec"
+    if not end_month.casefold().startswith(expected_end):
+        return {}
     session = (
         "Jan-June" if start_month.casefold().startswith("jan")
         else "July-December"
@@ -311,8 +314,8 @@ def _academic_calendar_metadata(title: str, text: str) -> dict:
                 month = datetime.strptime(date_match.group("month"), "%B").month
             except ValueError:
                 try:
-                    month = datetime.strptime(date_match.group("month"), "%b").month
                     day = int(date_match.group("day"))
+                    month = datetime.strptime(date_match.group("month"), "%b").month
                 except ValueError:
                     month = 0
             if month:

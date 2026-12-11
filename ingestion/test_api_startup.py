@@ -245,7 +245,7 @@ class ApiStartupTests(unittest.TestCase):
     def test_retrieval_not_found_status_is_normalized_to_api_contract(self):
         class FakeChain:
             async def ainvoke(self, _values):
-                return {"answer": "The available notices do not establish this.", "sources": [],
+                return {"answer": "I could not find a supporting source in the material retrieved.", "sources": [],
                         "status": "not_found_retrieval"}
 
         for directory in self._working_directories():

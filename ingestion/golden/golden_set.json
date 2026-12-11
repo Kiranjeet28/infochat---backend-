@@ -671,5 +671,62 @@
     ],
     "notes": "DRAFT, unverified. Facts taken from the stored notice text; check them against the official notice. Must give a one-line summary and the link, no names or roll numbers; check manually.",
     "verified": false
+  },
+  {
+    "id": "gndec_calendar_jan_june_2026_direct",
+    "question": "When does the Jan-June 2026 academic semester start at GNDEC?",
+    "type": "answerable",
+    "expected_status": "answered",
+    "must_contain_facts": [
+      "12 January 2026"
+    ],
+    "expected_notice_titles": [
+      "Academic Calendar for Session Jan-June 2026"
+    ],
+    "notes": "Verified from the official GNDEC PDF: https://www.gndec.ac.in/sites/default/files/AC%20jan-jun26.pdf. The Start of Semester row gives 12th January, 2026.",
+    "verified": true
+  },
+  {
+    "id": "gndec_calendar_jan_june_2026_paraphrase",
+    "question": "What is the first day of classes in the January through June 2026 academic session?",
+    "type": "paraphrase",
+    "expected_status": "answered",
+    "must_contain_facts": [
+      "12 January 2026"
+    ],
+    "expected_notice_titles": [
+      "Academic Calendar for Session Jan-June 2026"
+    ],
+    "notes": "Verified from the official GNDEC PDF: https://www.gndec.ac.in/sites/default/files/AC%20jan-jun26.pdf. The Start of Semester row gives 12th January, 2026.",
+    "verified": true
+  },
+  {
+    "id": "gndec_calendar_jan_june_2026_wrong_year",
+    "question": "Does the Jan-June 2026 academic calendar say the semester starts on 12 January 2025?",
+    "type": "answerable",
+    "expected_status": "answered",
+    "must_contain_facts": [
+      "12 January 2026",
+      "not 12 January 2025"
+    ],
+    "expected_notice_titles": [
+      "Academic Calendar for Session Jan-June 2026"
+    ],
+    "notes": "Verified from the official GNDEC PDF: https://www.gndec.ac.in/sites/default/files/AC%20jan-jun26.pdf. It names session Jan-June 2026 and gives 12th January, 2026 as the Start of Semester.",
+    "verified": true
+  },
+  {
+    "id": "gndec_calendar_jan_june_2025_other_session",
+    "question": "When does the Jan-June 2025 academic semester start at GNDEC?",
+    "type": "answerable",
+    "expected_status": "answered",
+    "must_contain_facts": [
+      "9 January 2025"
+    ],
+    "expected_notice_titles": [
+      "Academic Calendar for Session Jan-June 2025"
+    ],
+    "notes": "Verified from the official GNDEC PDF: https://gndec.ac.in/sites/default/files/AC%20Jan_Jun25.pdf. The Start of Semester row gives 9th January, 2025.",
+    "verified": true
   }
 ]

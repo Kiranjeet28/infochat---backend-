@@ -8,6 +8,7 @@ from operator import itemgetter
 import re
 import unicodedata
 from typing import Any, Callable
+from datetime import date
 
 from langchain_core.documents import Document
 from langchain_core.runnables import Runnable, RunnableBranch, RunnableLambda, RunnablePassthrough
@@ -163,6 +164,101 @@ def renumber_citations(text: str, mapping: dict[int, int]) -> str:
     return _CITATION_TOKEN_PATTERN.sub(replace, text)
 
 
+_MONTH_NUMBER = {
+    name.casefold(): number
+    for number, name in enumerate(
+        ("January", "February", "March", "April", "May", "June", "July",
+         "August", "September", "October", "November", "December"),
+        start=1,
+    )
+}
+_DATE_PATTERNS = (
+    re.compile(
+        r"\b(?P<day>\d{1,2})(?:st|nd|rd|th)?\s+"
+        r"(?P<month>January|February|March|April|May|June|July|August|September|October|November|December)"
+        r",?\s*(?P<year>20\d{2})\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"\b(?P<month>January|February|March|April|May|June|July|August|September|October|November|December)"
+        r"\s+(?P<day>\d{1,2})(?:st|nd|rd|th)?,?\s*(?P<year>20\d{2})\b",
+        re.IGNORECASE,
+    ),
+)
+_NUMERIC_DATE_PATTERN = re.compile(
+    r"\b(?P<first>\d{1,2})\s*[./-]\s*(?P<second>\d{1,2})"
+    r"\s*[./-]\s*(?P<year>20\d{2})\b"
+)
+_NEGATED_DATE_PREFIX = re.compile(
+    r"(?:\bnot\b|\brather\s+than\b|\binstead\s+of\b|\bdoes\s+not\s+say\b)"
+    r"(?:\s+the)?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _date_values(text: str) -> set[date]:
+    values: set[date] = set()
+    for pattern in _DATE_PATTERNS:
+        for match in pattern.finditer(text):
+            month = _MONTH_NUMBER[match.group("month").casefold()]
+            try:
+                values.add(date(int(match.group("year")), month, int(match.group("day"))))
+            except ValueError:
+                continue
+    for match in _NUMERIC_DATE_PATTERN.finditer(text):
+        first, second, year = (
+            int(match.group("first")),
+            int(match.group("second")),
+            int(match.group("year")),
+        )
+        for day, month in ((first, second), (second, first)):
+            try:
+                values.add(date(year, month, day))
+            except ValueError:
+                continue
+    return values
+
+
+def _answer_dates_supported(answer: str, documents: Sequence[Document]) -> bool:
+    """Require each asserted answer date to occur in evidence it cites."""
+    for sentence in re.split(r"(?<=[!?])\s+|(?<=[.])\s+(?=[A-Z])", answer):
+        citations, syntax_valid = extract_citations(sentence)
+        if not syntax_valid:
+            return False
+        cited_documents = [
+            documents[number - 1]
+            for number in citations
+            if 1 <= number <= len(documents)
+        ]
+        for match in (match for pattern in _DATE_PATTERNS for match in pattern.finditer(sentence)):
+            if _NEGATED_DATE_PREFIX.search(sentence[max(0, match.start() - 48) : match.start()]):
+                continue
+            value = _date_values(match.group(0))
+            if not value or not any(
+                value & _date_values(
+                    document.page_content
+                    + " "
+                    + str(document.metadata.get("published_at") or "")
+                )
+                for document in cited_documents
+            ):
+                return False
+        for match in _NUMERIC_DATE_PATTERN.finditer(sentence):
+            if _NEGATED_DATE_PREFIX.search(sentence[max(0, match.start() - 48) : match.start()]):
+                continue
+            value = _date_values(match.group(0))
+            if not value or not any(
+                value & _date_values(
+                    document.page_content
+                    + " "
+                    + str(document.metadata.get("published_at") or "")
+                )
+                for document in cited_documents
+            ):
+                return False
+    return True
+
+
 def _validate_answer(values: dict[str, Any]) -> dict[str, Any]:
     """Reject answers without citations or with citations outside retrieved evidence."""
     documents: Sequence[Document] = values["documents"]
@@ -191,7 +287,7 @@ def _validate_answer(values: dict[str, Any]) -> dict[str, Any]:
         }
     valid = bool(citations) and syntax_valid and all(
         1 <= number <= len(documents) for number in citations
-    )
+    ) and _answer_dates_supported(answer, documents)
     return {
         "answer": answer if valid else FRIENDLY_INVALID_CITATION_MESSAGE,
         "sources": sources,

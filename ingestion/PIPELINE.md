@@ -23,6 +23,27 @@ Successfully embedded chunk rows include `embedding_status="succeeded"` and
 HTTP failures log only the status and PostgREST error code, not credentials or
 response bodies.
 
+## Official academic calendars
+
+`academic_calendars.json` is a small allowlisted set of official GNDEC PDF
+sources. The regular ingestion run fetches and processes these records alongside
+the notices API; they use the same PDF size/type checks, review gate, chunker,
+and Supabase indexing path. Keep each entry's publication date and source URL
+verified against the linked official PDF.
+
+Calendar extraction records the named session in the existing `semester` field,
+the year stated by the session (without inferring a multi-year range), and
+recognized event/date pairs. A source-derived metadata line is stored with the
+PDF text so the year and event are available to both full-text and embedding
+search without a database schema change. Queries naming a Jan-June or
+July-December session also use an exact session filter. Retrieval does not apply
+a publication-age cutoff: an older calendar remains eligible for its named
+session unless it is superseded or withdrawn.
+
+The golden set includes verified Jan-June 2025 and Jan-June 2026 start-date
+checks; these facts were confirmed from the official PDF URLs in each case.
+Golden cases not marked `verified: true` remain drafts.
+
 ## Fetch safety (all notice fetches go through `ingestion/safe_fetch.py`)
 
 - https only, no credentials in URLs, standard port. **Notices come only from the host of `NOTICES_API_URL`** (default `infocascade-database.onrender.com`); no other host is contacted unless you list it in `SAFE_FETCH_ALLOWED_HOSTS` (comma separated, exact or subdomain match, for example `gndec.ac.in`). A blocked host is refused before any DNS lookup or connection. Note: the notices API carries only short summaries; the full notice text and PDFs are on the college site, so with the default a notice whose text is not in the API fails as `official_page_not_allowed` and nothing is written (the run exits 1 with a hint). The review gate's `ALLOWED_SOURCE_DOMAINS` (`gndec.ac.in`) only checks the link shown to students; it contacts nothing.
