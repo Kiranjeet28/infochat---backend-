@@ -71,9 +71,10 @@ The full list with defaults is in `.env.example`. Never put a real value there.
 
 ## 7. Ingestion schedule
 
-- The workflow `.github/workflows/cascadeiq-ingest.yml` runs on a schedule only when the repository variable `INGEST_ENABLED` is `true`; manual runs always work.
-- Enable it only after **two successful manual real runs**: the first may change data; the second must report `new 0` and `changed 0`.
-- Before enabling, align the workflow's Python version and `ingestion/requirements-ingest.txt` pins with the tested set (see `requirements-api.txt`); today they differ.
+- The workflow `.github/workflows/cascadeiq-ingest.yml` runs every day at 00:17 UTC (05:47 IST), in full mode with Supabase writes enabled. No `INGEST_ENABLED` variable is required.
+- Manual runs also default to full mode with writes enabled; their mode and dry-run inputs can still be changed intentionally.
+- Configure the `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` repository Actions secrets. GitHub may disable scheduled workflows in public repositories after 60 days without repository activity; re-enable the workflow in Actions if that happens.
+- The workflow uses Python 3.11 and `ingestion/requirements-ingest.txt`; the API uses different pins in `requirements-api.txt`.
 
 ## 8. Docker (local test, when Docker is available)
 

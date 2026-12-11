@@ -246,11 +246,16 @@ class RunPipelineOfflineTests(unittest.TestCase):
         self.assertEqual(summary["needs_review"], {})
         self.assertEqual(summary["new"], 1)
 
-    def test_workflow_has_schedule_guard_and_structural_order(self):
+    def test_workflow_runs_daily_full_without_dry_run(self):
         workflow=Path(__file__).parents[1]/".github/workflows/cascadeiq-ingest.yml"
         source=workflow.read_text(encoding="utf-8")
         self.assertIn("schedule:",source)
-        self.assertIn("if: github.event_name == 'workflow_dispatch' || vars.INGEST_ENABLED == 'true'",source)
+        self.assertIn('cron: "17 0 * * *"',source)
+        self.assertIn("default: full",source)
+        self.assertIn("default: false",source)
+        self.assertIn("PIPELINE_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'full' }}",source)
+        self.assertIn("PIPELINE_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}",source)
+        self.assertNotIn("INGEST_ENABLED",source)
         self.assertIn("SAFE_FETCH_ALLOWED_HOSTS:",source)
         self.assertLess(source.index("jobs:"),source.index("  ingest:"))
         self.assertLess(source.index("  ingest:"),source.index("    steps:"))

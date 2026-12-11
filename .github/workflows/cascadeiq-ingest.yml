@@ -3,19 +3,19 @@ name: CascadeIQ ingestion
 
 on:
   schedule:
-    - cron: "17 */6 * * *"
+    - cron: "17 0 * * *"
   workflow_dispatch:
     inputs:
       mode:
         description: Ingestion mode
         type: choice
         options: [incremental, full]
-        default: incremental
+        default: full
         required: true
       dry_run:
         description: Do not write to Supabase
         type: boolean
-        default: true
+        default: false
         required: true
 
 permissions:
@@ -27,7 +27,6 @@ concurrency:
 
 jobs:
   ingest:
-    if: github.event_name == 'workflow_dispatch' || vars.INGEST_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -50,7 +49,7 @@ jobs:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           EMBEDDING_ALLOW_DOWNLOAD: "1"
-          PIPELINE_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'incremental' }}
+          PIPELINE_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'full' }}
           PIPELINE_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || 'false' }}
         run: |
           set +e

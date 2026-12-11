@@ -155,7 +155,13 @@ embeddings.
 
 ## Daily update job status
 
-There is no scheduled job configured yet. The existing manual stages are:
+The GitHub Actions workflow `.github/workflows/cascadeiq-ingest.yml` runs daily at
+00:17 UTC (05:47 IST), in full mode with Supabase writes enabled. It requires the
+`SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` Actions secrets. Manual runs also
+default to full mode and writes enabled; the workflow inputs remain available
+for intentional overrides.
+
+The local manual stages are:
 
 1. `python .\ingestion\run_ingestion.py` fetches notices and writes the local
    raw and extracted JSON files.
@@ -164,9 +170,10 @@ There is no scheduled job configured yet. The existing manual stages are:
 3. `python .\ingestion\chunk_notices.py` indexes eligible notices and embeds
    their chunks.
 
-Schedule these stages in that order only after configuring the runtime and
-approving the recurring notice-data transfer to Supabase. Newly fetched
-unreviewed notices remain `needs_review` and are not returned by retrieval.
+Newly fetched unreviewed notices remain `needs_review` and are not returned by
+retrieval. GitHub may disable scheduled workflows in public repositories after
+60 days without repository activity; re-enable the workflow in Actions if that
+happens.
 
 ## Beta settings, limits and deployment
 
