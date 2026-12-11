@@ -8,7 +8,6 @@ from operator import itemgetter
 import re
 import unicodedata
 from typing import Any, Callable
-from datetime import date
 
 from langchain_core.documents import Document
 from langchain_core.runnables import Runnable, RunnableBranch, RunnableLambda, RunnablePassthrough
@@ -193,6 +192,13 @@ _NUMERIC_DATE_PATTERN = re.compile(
     r"\b(?P<first>\d{1,2})\s*[./-]\s*(?P<second>\d{1,2})"
     r"\s*[./-]\s*(?P<year>20\d{2})\b"
 )
+_ISO_DATE_PATTERN = re.compile(
+    r"\b(?P<year>20\d{2})-(?P<month>\d{1,2})-(?P<day>\d{1,2})(?=T|\b)"
+)
+_ANSWER_DATE_PATTERNS = _DATE_PATTERNS + (
+    _NUMERIC_DATE_PATTERN,
+    _ISO_DATE_PATTERN,
+)
 _NEGATED_DATE_PREFIX = re.compile(
     r"(?:\bnot\b|\brather\s+than\b|\binstead\s+of\b|\bdoes\s+not\s+say\b)"
     r"(?:\s+the)?\s*$",
@@ -215,11 +221,21 @@ def _date_values(text: str) -> set[date]:
             int(match.group("second")),
             int(match.group("year")),
         )
-        for day, month in ((first, second), (second, first)):
-            try:
-                values.add(date(year, month, day))
-            except ValueError:
-                continue
+        try:
+            values.add(date(year, second, first))
+        except ValueError:
+            continue
+    for match in _ISO_DATE_PATTERN.finditer(text):
+        try:
+            values.add(
+                date(
+                    int(match.group("year")),
+                    int(match.group("month")),
+                    int(match.group("day")),
+                )
+            )
+        except ValueError:
+            continue
     return values
 
 
@@ -234,20 +250,11 @@ def _answer_dates_supported(answer: str, documents: Sequence[Document]) -> bool:
             for number in citations
             if 1 <= number <= len(documents)
         ]
-        for match in (match for pattern in _DATE_PATTERNS for match in pattern.finditer(sentence)):
-            if _NEGATED_DATE_PREFIX.search(sentence[max(0, match.start() - 48) : match.start()]):
-                continue
-            value = _date_values(match.group(0))
-            if not value or not any(
-                value & _date_values(
-                    document.page_content
-                    + " "
-                    + str(document.metadata.get("published_at") or "")
-                )
-                for document in cited_documents
-            ):
-                return False
-        for match in _NUMERIC_DATE_PATTERN.finditer(sentence):
+        for match in (
+            match
+            for pattern in _ANSWER_DATE_PATTERNS
+            for match in pattern.finditer(sentence)
+        ):
             if _NEGATED_DATE_PREFIX.search(sentence[max(0, match.start() - 48) : match.start()]):
                 continue
             value = _date_values(match.group(0))

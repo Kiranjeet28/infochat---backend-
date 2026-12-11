@@ -8,7 +8,7 @@ The pipeline exits with code `2` when ingestion completes with warnings; the wor
 
 To run manually, open **Actions → CascadeIQ ingestion → Run workflow** and review the mode and dry-run inputs before starting; the defaults are full mode and writes enabled. The pipeline summary JSON is uploaded as a seven day artifact; the step summary contains counts and review reason codes by notice ID. Warnings explain an incomplete fetch or a skipped full mode withdrawal (fetch incomplete, threshold exceeded, or missing `withdrawn` column).
 
-For local dry run, set the three values in the process environment or in `backend/.env`, then run from the repository root:
+For local dry run, set the three values in the process environment or in `backend/.env`. Include `SAFE_FETCH_ALLOWED_HOSTS=gndec.ac.in` when retrieving the curated calendar PDFs, then run from the repository root:
 
 ```powershell
 python .\ingestion\run_pipeline.py --mode incremental --dry-run

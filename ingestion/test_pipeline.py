@@ -3,7 +3,7 @@ from unittest.mock import patch
 
 import requests
 
-from extract_text import link_notice_versions, process_notices
+from extract_text import link_notice_versions, process_notices, validate_notice
 
 
 def make_notice(**overrides):
@@ -24,6 +24,16 @@ def make_notice(**overrides):
 
 
 class IngestionPipelineTests(unittest.TestCase):
+    def test_official_calendar_day_first_publication_date_is_valid(self):
+        notice = {
+            "title": "Academic Calendar for Session Jan-June 2026",
+            "date": "17 December 2025",
+            "text": "Academic calendar source text.",
+            "source": {"official_notice_url": "https://gndec.ac.in/calendar.pdf"},
+        }
+        validated = validate_notice(notice)
+        self.assertNotIn("missing_or_invalid_date", validated["review_flags"])
+
     def test_open_elective_extension_does_not_conflict_with_other_sessions(self):
         notices = [
             {

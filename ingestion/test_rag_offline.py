@@ -33,7 +33,11 @@ from ingestion.answer_chain import (
 from ingestion.chat_model import generate_answer
 import ingestion.chat_model as provider_module
 import ingestion.evaluate_chain as evaluate_chain
-from ingestion.langchain_retriever import NoticeRetriever, _historical_search_query
+from ingestion.langchain_retriever import (
+    NoticeRetriever,
+    _calendar_search_query,
+    _historical_search_query,
+)
 from ingestion.evaluate_chain import (
     RESULT_COLUMNS,
     _append_debug_record,
@@ -206,6 +210,17 @@ class CitationTests(unittest.TestCase):
         self.assertEqual(corrected["status"], "answered")
         self.assertTrue(corrected["citations_valid"])
 
+    def test_answer_date_support_normalizes_iso_publication_dates(self):
+        document = Document(
+            page_content="Notice body",
+            metadata={"title": "Notice", "published_at": "2026-09-02T00:00:00Z"},
+        )
+        result = _validate_answer({
+            "documents": [document],
+            "answer": "The notice was published on 2 September 2026 [1].",
+        })
+        self.assertEqual(result["status"], "answered")
+
     def test_out_of_range_citation_inside_not_found_is_invalid(self):
         result = self.validate("NOT_FOUND [9]")
         self.assertEqual(result["status"], "invalid_citation")
@@ -293,6 +308,26 @@ class RetrievalAndRoutingTests(unittest.TestCase):
             self.assertEqual(documents[0].metadata["title"], f"Academic Calendar for Session {expected_session}")
             self.assertEqual({semester for _, semester in calls}, {expected_session})
             self.assertTrue(any(query.startswith("official GNDEC academic calendar") for query, _ in calls))
+
+    def test_november_exam_schedule_does_not_trigger_calendar_session_search(self):
+        question = "What is the GNDEC November 2026 examination form schedule?"
+        calls = []
+
+        def fake_retrieve(search_query, **kwargs):
+            calls.append((search_query, kwargs.get("semester")))
+            return [{
+                "chunk_id": "november-exam",
+                "chunk_text": "The November 2026 examination form schedule.",
+                "notice_id": "exam-2026-11",
+                "title": "November 2026 examination form schedule",
+            }]
+
+        with patch("ingestion.langchain_retriever.retrieve", side_effect=fake_retrieve):
+            documents = NoticeRetriever().invoke(question)
+
+        self.assertIsNone(_calendar_search_query(question))
+        self.assertEqual(len(documents), 1)
+        self.assertEqual(calls, [(question, None)])
 
     def test_official_calendar_metadata_is_extracted_and_indexed(self):
         metadata = extract_metadata(

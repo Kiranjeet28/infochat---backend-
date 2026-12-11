@@ -356,7 +356,8 @@ def _valid_notice_date(value: str | None) -> bool:
         return False
     for date_format in (
         "%B %d, %Y", "%b %d, %Y", "%Y-%m-%d", "%d/%m/%Y", "%m/%d/%Y",
-        "%d.%m.%Y", "%d-%m-%Y", "%d/%m/%y", "%m/%d/%y", "%d.%m.%y", "%d-%m-%y",
+        "%d.%m.%Y", "%d-%m-%Y", "%d %B %Y", "%d %b %Y",
+        "%d/%m/%y", "%m/%d/%y", "%d.%m.%y", "%d-%m-%y",
     ):
         try:
             datetime.strptime(value.strip(), date_format)
