@@ -69,6 +69,18 @@ class ApiResponseTests(unittest.TestCase):
         self.assertEqual([source.title for source in response.sources], ["second", "first"])
         self.assertEqual(response.sources_kind, "cited")
 
+    def test_notification_source_fields_are_additive_and_frontend_compatible(self):
+        with patch.object(api, "_data_as_of", return_value=None):
+            response = self.call_api({
+                "answer": "The notice says this [1].",
+                "sources": [{**self.source("notification"), "publisher": "administrator",
+                             "excerpt": "Visible InfoCascade excerpt."}],
+                "status": "answered", "citations_valid": True,
+            })
+        self.assertEqual(response.sources[0].publisher, "administrator")
+        self.assertEqual(response.sources[0].excerpt, "Visible InfoCascade excerpt.")
+        self.assertEqual(response.sources[0].source_url, "https://example.test/notification")
+
     def test_citations_are_renumbered_to_match_trimmed_sources(self):
         response = self.call_api({
             "answer": "Results online [1]; dates [3].",
@@ -151,26 +163,27 @@ class ApiResponseTests(unittest.TestCase):
     def test_latest_notices_orders_and_filters_topics_with_empty_fallback(self):
         rows = [
             {"title": "Result published", "published_at": "2026-11-05",
-             "source_url": "https://example.test/result"},
+             "source_url": "https://erp.gndec.ac.in/noticeboard/result"},
             {"title": "Older result", "published_at": "2026-11-01",
-             "source_url": "https://example.test/older"},
+             "source_url": "https://erp.gndec.ac.in/noticeboard/older"},
         ]
         with patch.object(api, "_notice_select", return_value=rows) as select:
             notices = api._latest_notice_rows("result")
         self.assertEqual([notice["title"] for notice in notices], ["Result published", "Older result"])
-        self.assertIn("title", select.call_args.args[0])
+        self.assertIn("title.ilike", select.call_args.args[0]["or"])
+        self.assertIn("text.ilike", select.call_args.args[0]["or"])
 
-        with patch.object(api, "_notice_select", side_effect=[[], rows]) as select:
+        with patch.object(api, "_notice_select", return_value=[]) as select:
             notices = api._latest_notice_rows("fee")
-        self.assertEqual([notice["title"] for notice in notices], ["Result published", "Older result"])
-        self.assertNotIn("title", select.call_args_list[1].args[0])
+        self.assertEqual(notices, [])
+        self.assertEqual(select.call_count, 1)
 
     def test_latest_notice_sort_uses_calendar_dates_not_text_order(self):
         rows = [
             {"title": "September notice", "published_at": "September 30, 2026",
-             "source_url": "https://example.test/september"},
+             "source_url": "https://erp.gndec.ac.in/noticeboard/september"},
             {"title": "December notice", "published_at": "December 4, 2026",
-             "source_url": "https://example.test/december"},
+             "source_url": "https://erp.gndec.ac.in/noticeboard/december"},
         ]
         with patch.object(api, "_notice_select", return_value=rows) as select:
             notices = api._latest_notice_rows(None)
@@ -187,8 +200,8 @@ class ApiResponseTests(unittest.TestCase):
         api._data_as_of_cached_at = 0.0
         with patch.object(api, "_notice_select", side_effect=[
             [
-                {"published_at": "September 30, 2026"},
-                {"published_at": "December 4, 2026"},
+                {"published_at": "September 30, 2026", "source_url": "https://erp.gndec.ac.in/noticeboard/september"},
+                {"published_at": "December 4, 2026", "source_url": "https://erp.gndec.ac.in/noticeboard/december"},
             ],
             [{"fetched_at": "2026-12-07T01:09:53+00:00"}],
         ]) as select:

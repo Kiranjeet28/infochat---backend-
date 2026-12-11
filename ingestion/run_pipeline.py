@@ -293,6 +293,7 @@ def _row(notice: dict[str, Any]) -> dict[str, Any]:
 
 
 def run(*, mode: str = "incremental", dry_run: bool = False, max_pages: int | None = None,
+        infocascade_only: bool = False,
         api_url: str | None = None, store: Any = None, session: Any = None,
         processor=process_notices, embedder_factory=None) -> tuple[int, dict[str, Any]]:
     global CURRENT_STAGE
@@ -301,7 +302,7 @@ def run(*, mode: str = "incremental", dry_run: bool = False, max_pages: int | No
     api_url = api_url or os.environ["NOTICES_API_URL"]
     session = session or requests.Session()
     pages_cap = max_pages or (5 if mode == "incremental" else 200)
-    summary: dict[str, Any] = {"mode":mode,"dry_run":dry_run,"fetched":0,"new":0,"changed":0,"unchanged":0,"superseded":0,"needs_review":{},"length_only":[],"failed":0,"failed_notices":{},"source_refresh_failures":[],"chunks_written":0,"embeddings_written":0,"kb_version_before":None,"kb_version_after":None,"cache_entries_invalidated":0,"warnings":[],"duration_seconds":0}
+    summary: dict[str, Any] = {"mode":mode,"dry_run":dry_run,"infocascade_only":infocascade_only,"fetched":0,"new":0,"changed":0,"unchanged":0,"superseded":0,"needs_review":{},"length_only":[],"failed":0,"failed_notices":{},"source_refresh_failures":[],"chunks_written":0,"embeddings_written":0,"kb_version_before":None,"kb_version_after":None,"cache_entries_invalidated":0,"warnings":[],"duration_seconds":0}
     CURRENT_STAGE = "notices_api_warmup"
     warm_up(session, api_url)
     if store is None:
@@ -330,12 +331,15 @@ def run(*, mode: str = "incremental", dry_run: bool = False, max_pages: int | No
                 for n in page_processed
             ):
                 break
-    try:
-        official_sources, source_failures = official_gndec_sources()
-    except Exception as error:
-        official_sources, source_failures = [], [
-            {"source_page": "official_gndec_pages", "error_type": type(error).__name__}
-        ]
+    if infocascade_only:
+        official_sources, source_failures = [], []
+    else:
+        try:
+            official_sources, source_failures = official_gndec_sources()
+        except Exception as error:
+            official_sources, source_failures = [], [
+                {"source_page": "official_gndec_pages", "error_type": type(error).__name__}
+            ]
     summary["source_refresh_failures"] = source_failures
     source_refresh_failed = bool(source_failures)
     if source_refresh_failed:
@@ -488,7 +492,8 @@ def run(*, mode: str = "incremental", dry_run: bool = False, max_pages: int | No
     if mode == "full":
         CURRENT_STAGE = "full_run_withdrawal_check"
         missing = set(known) - source_ids - failed_source_ids
-        if not completed: summary["warnings"].append("withdrawal skipped: fetch was incomplete")
+        if infocascade_only: summary["withdrawal_skipped"] = "InfoCascade-only mode preserves other indexed source types"
+        elif not completed: summary["warnings"].append("withdrawal skipped: fetch was incomplete")
         elif source_refresh_failed: summary["warnings"].append("withdrawal skipped: official source refresh failed")
         elif len(missing) > 5 or (known and len(missing) / len(known) > .10): summary["warnings"].append("withdrawal skipped: missing count exceeds 5 or 10 percent threshold")
         elif not store.withdrawn_available(): summary["warnings"].append("withdrawal skipped: notices.withdrawn column is missing")
@@ -520,6 +525,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--mode", choices=("incremental","full"), default="incremental")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--infocascade-only", action="store_true",
+                        help="Fetch/index InfoCascade feed records only; skip GNDEC page scraping and withdrawals")
     parser.add_argument("--max-pages", type=int)
     parser.add_argument("--summary-file", type=Path)
     args = parser.parse_args(argv)
@@ -528,7 +535,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Missing required environment variable: {name}", file=sys.stderr)
             return 1
     try:
-        code, summary = run(mode=args.mode, dry_run=args.dry_run, max_pages=args.max_pages)
+        code, summary = run(mode=args.mode, dry_run=args.dry_run, max_pages=args.max_pages,
+                            infocascade_only=args.infocascade_only)
     except Exception as error:
         safe_error = f"Pipeline failed during stage '{CURRENT_STAGE}'; inspect the workflow run summary."
         if isinstance(error, RuntimeError):

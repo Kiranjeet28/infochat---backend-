@@ -307,6 +307,21 @@ class RunPipelineOfflineTests(unittest.TestCase):
             _, summary=pipeline.run(mode="full",dry_run=True,api_url="https://api.example.test",store=store,session=api,processor=processed)
         self.assertEqual(store.writes,[]); self.assertEqual(summary["kb_version_before"],"4")
 
+    def test_infocascade_only_skips_external_page_scraping(self):
+        api = FakeAPI({1: []})
+        store = FakeStore()
+        with (
+            patch.object(pipeline, "warm_up"),
+            patch.object(pipeline, "official_gndec_sources", side_effect=AssertionError("external scrape")),
+        ):
+            _, summary = pipeline.run(
+                mode="incremental", infocascade_only=True,
+                api_url="https://api.example.test", store=store, session=api,
+                processor=processed,
+            )
+        self.assertTrue(summary["infocascade_only"])
+        self.assertEqual(api.calls, [1])
+
     def test_review_gate_lists_missing_conditions(self):
         status,reasons=pipeline.decide_review_status({"title":"","url":"http://bad.test/x","text":"short","extraction_confidence":.1,"published_at":"bad"})
         self.assertEqual(status,"needs_review")

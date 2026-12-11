@@ -24,6 +24,7 @@ from typing import Literal
 from uuid import uuid4
 from pathlib import Path
 from contextvars import ContextVar
+from urllib.parse import urlparse
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
@@ -35,7 +36,7 @@ from ingestion.answer_chain import build_answer_chain
 from ingestion.answer_chain import extract_citations, renumber_citations
 from ingestion.feedback_store import SupabaseFeedbackStore
 from ingestion.limits import GlobalModelCap, SlidingWindowLimiter, client_id, env_int
-from ingestion.answer_config import plain_text_answers_enabled
+from ingestion.answer_config import plain_text_answers_enabled, normalize_marker, restricted_notice_patterns
 from ingestion.answer_config import OFFICIAL_NOTICEBOARD_URL
 from ingestion.cache_config import cache_enabled, cache_ttl_seconds
 from ingestion.cache_store import (
@@ -43,7 +44,7 @@ from ingestion.cache_store import (
     privacy_guard, question_hash, read_kb_version, verify_cached_sources,
     validated_cache_hit,
 )
-from ingestion.langchain_retriever import NoticeRetriever
+from ingestion.langchain_retriever import NoticeRetriever, is_infocascade_notification_query
 from ingestion.prompt import PROMPT_VERSION
 from ingestion.provider_config import ProviderRuntimeConfig, require_enabled_provider_config
 from ingestion.retrieve import initialize_embedding_model
@@ -246,12 +247,16 @@ class SourceCard(BaseModel):
     title: str | None = None
     published_at: str | None = None
     source_url: str | None = None
+    publisher: str | None = None
+    excerpt: str | None = None
 
 
 class LatestNotice(BaseModel):
     title: str
     date: str | None = None
     link: str
+    publisher: str | None = None
+    excerpt: str | None = None
 
 
 class AskResponse(BaseModel):
@@ -318,6 +323,24 @@ def _published_at_sort_key(row: dict) -> tuple[bool, datetime]:
     return parsed is not None, parsed or datetime.min.replace(tzinfo=timezone.utc)
 
 
+def _is_infocascade_notice_url(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    parsed = urlparse(value)
+    try:
+        safe_port = parsed.port in (None, 443)
+    except ValueError:
+        safe_port = False
+    return (
+        parsed.scheme == "https"
+        and parsed.hostname == "erp.gndec.ac.in"
+        and parsed.username is None
+        and parsed.password is None
+        and safe_port
+        and parsed.path.startswith("/noticeboard/")
+    )
+
+
 def _data_as_of() -> dict[str, str] | None:
     """Read freshness metadata with a short in-memory TTL; failures are fail-open."""
     global _data_as_of_cache, _data_as_of_cached_at
@@ -327,7 +350,7 @@ def _data_as_of() -> dict[str, str] | None:
             return dict(_data_as_of_cache)
     try:
         published = _notice_select({
-            "select": "published_at", "review_status": "eq.ok", "superseded_by": "is.null",
+            "select": "published_at,source_url", "review_status": "eq.ok", "superseded_by": "is.null",
             "limit": "1000",
         })
         fetched = _notice_select({
@@ -337,7 +360,9 @@ def _data_as_of() -> dict[str, str] | None:
         dated_rows = [
             (parsed, str(row["published_at"]))
             for row in published
-            if row.get("published_at") and (parsed := _parse_published_at(row["published_at"])) is not None
+            if row.get("published_at")
+            and _is_infocascade_notice_url(row.get("source_url"))
+            and (parsed := _parse_published_at(row["published_at"])) is not None
         ]
         if dated_rows:
             result["latest_notice_date"] = max(dated_rows, key=lambda item: item[0])[1]
@@ -356,25 +381,50 @@ def _data_as_of() -> dict[str, str] | None:
 
 def _latest_notice_rows(topic: str | None) -> list[dict]:
     params = {
-        "select": "title,published_at,source_url",
+        "select": "notice_id,title,published_at,source_url,text",
         "review_status": "eq.ok",
         "superseded_by": "is.null",
         "limit": "1000",
     }
     if topic:
-        params["title"] = f"ilike.*{topic}*"
+        params["or"] = f"(title.ilike.*{topic}*,text.ilike.*{topic}*)"
     rows = _notice_select(params)
-    if topic and not rows:
-        params.pop("title")
-        rows = _notice_select(params)
-    rows.sort(key=_published_at_sort_key, reverse=True)
-    return [
-        {"title": str(row.get("title") or "Untitled notice"),
-         "date": str(row["published_at"]) if row.get("published_at") else None,
-         "link": str(row["source_url"])}
-        for row in rows
-        if isinstance(row.get("source_url"), str) and row["source_url"].startswith("https://")
-    ][:5]
+    rows.sort(key=lambda row: (
+        *_published_at_sort_key(row),
+        str(row.get("title") or "").casefold(),
+        str(row.get("source_url") or ""),
+    ), reverse=True)
+    notices = []
+    seen: set[str] = set()
+    for row in rows:
+        url = row.get("source_url")
+        # The InfoCascade feed's notice records link to its noticeboard. This
+        # keeps unrelated indexed GNDEC pages out of the notification feed.
+        if not _is_infocascade_notice_url(url):
+            continue
+        identity = str(row.get("notice_id") or url)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        body = str(row.get("text") or "")
+        publisher = re.search(r"(?im)^InfoCascade publisher:\s*(.+)$", body)
+        excerpt = re.search(r"(?im)^InfoCascade visible notification excerpt:\s*(.+)$", body)
+        restricted_markers = restricted_notice_patterns()
+        restricted_source = any(
+            marker in normalize_marker(str(row.get(key) or ""))
+            for key in ("title", "category")
+            for marker in restricted_markers
+        )
+        notices.append({
+            "title": str(row.get("title") or "Untitled notice"),
+            "date": str(row["published_at"]) if row.get("published_at") else None,
+            "link": url,
+            "publisher": publisher.group(1).strip() if publisher else None,
+            "excerpt": excerpt.group(1).strip() if excerpt and not restricted_source else None,
+        })
+        if len(notices) == 5:
+            break
+    return notices
 
 
 def _noticeboard_guidance(answer: str, data_as_of: dict[str, str] | None) -> str:
@@ -483,9 +533,14 @@ def ask(request: Request, body: AskRequest) -> AskResponse | JSONResponse:
             notices = _latest_notice_rows(latest_topic or None)
             topic_text = f" matching {latest_topic}" if latest_topic else ""
             answer = (
-                f"Here are the newest notices{topic_text}."
+                "Here are the newest InfoCascade notices: " + "; ".join(
+                    f"{notice['title']}"
+                    + (f", published {notice['date']}" if notice.get("date") else "")
+                    + (f", publisher {notice['publisher']}" if notice.get("publisher") else "")
+                    for notice in notices
+                ) + "."
                 if notices else
-                f"There are no searchable notices{topic_text}; please check the official noticeboard."
+                f"No InfoCascade notification records are currently available{topic_text}."
             )
             return AskResponse(
                 answer=answer,
@@ -509,7 +564,13 @@ def ask(request: Request, body: AskRequest) -> AskResponse | JSONResponse:
                 cached=False, links=routed["links"], data_as_of=freshness,
             )
 
-        cache_allowed = cache_enabled() and not privacy_guard(question)
+        # Existing cached answers may predate InfoCascade-only context and can
+        # carry an unrelated citation. Re-run retrieval for notification asks.
+        cache_allowed = (
+            cache_enabled()
+            and not privacy_guard(question)
+            and not is_infocascade_notification_query(question)
+        )
         if not cache_allowed:
             logger.info("status=cache_bypass cached=false question_length=%d", len(question))
         current_key = None
@@ -648,7 +709,11 @@ def ask(request: Request, body: AskRequest) -> AskResponse | JSONResponse:
                 if label and url not in seen_link_urls:
                     seen_link_urls.add(url)
                     fallback_links.append({"label": label, "url": url})
-        if status in {"not_found", "ai_unavailable"} and not _has_official_calendar_fallback(sources):
+        if (
+            status in {"not_found", "ai_unavailable"}
+            and not _has_official_calendar_fallback(sources)
+            and not is_infocascade_notification_query(question)
+        ):
             answer = _noticeboard_guidance(answer, freshness)
 
         if cache_allowed and status == "answered" and citations_valid and current_key and kb_version:

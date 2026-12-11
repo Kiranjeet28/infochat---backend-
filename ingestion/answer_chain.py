@@ -28,7 +28,7 @@ from ingestion.answer_config import (
     normalize_marker,
     restricted_notice_patterns,
 )
-from ingestion.langchain_retriever import NoticeRetriever
+from ingestion.langchain_retriever import NoticeRetriever, is_infocascade_notification_query
 from ingestion.prompt import NOTICE_ANSWER_PROMPT
 from ingestion.provider_config import ProviderRuntimeConfig
 from ingestion.redirects import REDIRECT_CALCULATOR, REDIRECT_TIMETABLE
@@ -447,7 +447,7 @@ def _validate_answer(values: dict[str, Any]) -> dict[str, Any]:
     sources = [
         {
             key: document.metadata.get(key)
-            for key in ("notice_id", "title", "published_at", "source_url", "content_hash")
+            for key in ("notice_id", "title", "published_at", "source_url", "content_hash", "publisher", "excerpt")
         }
         for document in documents
     ]
@@ -500,7 +500,10 @@ def _validate_generation(values: dict[str, Any]) -> dict[str, Any]:
                     "retry_wait_seconds", "error_type",
                 )},
             }
-        fallback = _official_source_fallback(str(values.get("question") or ""))
+        fallback = (
+            None if is_infocascade_notification_query(str(values.get("question") or ""))
+            else _official_source_fallback(str(values.get("question") or ""))
+        )
         if fallback and validated["status"] in {
             "invalid_citation", "not_found_model", "not_found_retrieval"
         }:
@@ -513,7 +516,7 @@ def _validate_generation(values: dict[str, Any]) -> dict[str, Any]:
         sources = [
             {
                 key: document.metadata.get(key)
-                for key in ("notice_id", "title", "published_at", "source_url", "content_hash")
+                for key in ("notice_id", "title", "published_at", "source_url", "content_hash", "publisher", "excerpt")
             }
             for document in documents
         ]
@@ -536,7 +539,8 @@ def _validate_generation(values: dict[str, Any]) -> dict[str, Any]:
 
 
 def _no_evidence(values: dict[str, Any]) -> dict[str, Any]:
-    fallback = _official_source_fallback(str(values.get("question") or ""))
+    question = str(values.get("question") or "")
+    fallback = None if is_infocascade_notification_query(question) else _official_source_fallback(question)
     if fallback:
         return {
             "answer": fallback["answer"],
@@ -552,7 +556,7 @@ def _no_evidence(values: dict[str, Any]) -> dict[str, Any]:
             "error_type": None,
         }
     return {
-        "answer": _question_specific_not_found(str(values.get("question") or "")),
+        "answer": _question_specific_not_found(question),
         "sources": [],
         "status": "not_found_retrieval",
         "citations_valid": None,
@@ -566,8 +570,69 @@ def _no_evidence(values: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _deterministic_notification_answer(values: dict[str, Any]) -> dict[str, Any] | None:
+    """Answer simple record-field questions directly to avoid model variance."""
+    documents: Sequence[Document] = values["documents"]
+    if not documents:
+        return None
+    question = str(values.get("question") or "")
+    if not is_infocascade_notification_query(question):
+        return None
+    first = documents[0]
+    title = str(first.metadata.get("title") or "").strip()
+    evidence = first.page_content
+    answer = None
+    if title and re.search(r"\b(?:title|name)\b", question, re.IGNORECASE):
+        answer = f'The notification title is “{title}” [1].'
+    elif re.search(r"\b(?:session|semester|term)\b", question, re.IGNORECASE):
+        session_pattern = r"\b(Jan(?:uary)?|July)\s*[-–—]\s*(June|December)\s*,?\s*(20\d{2})\b"
+        requested_session = re.search(session_pattern, question, re.IGNORECASE)
+        found_sessions = list(re.finditer(session_pattern, f"{title}\n{evidence}", re.IGNORECASE))
+        match = next((candidate for candidate in found_sessions if not requested_session or (
+            candidate.group(1).casefold().startswith(requested_session.group(1).casefold()[:3])
+            and candidate.group(2).casefold().startswith(requested_session.group(2).casefold()[:3])
+            and candidate.group(3) == requested_session.group(3)
+        )), None)
+        if match:
+            start = "Jan" if match.group(1).casefold().startswith("jan") else "July"
+            end = "June" if match.group(2).casefold().startswith("jun") else "December"
+            answer = f"The notification mentions the {start}-{end} {match.group(3)} session [1]."
+        elif re.search(r"\b(?:what|which|is|does|mentioned|mentions)\b", question, re.IGNORECASE):
+            answer = "The session is not available in the retrieved InfoCascade notification data [1]."
+    elif re.search(r"\bpublisher\b|\bwho published\b", question, re.IGNORECASE):
+        match = re.search(r"(?im)^InfoCascade publisher:\s*(.+)$", evidence)
+        if match:
+            answer = f"The notification lists {match.group(1).strip()} as its publisher [1]."
+        else:
+            answer = "The publisher is not available in the retrieved InfoCascade notification data [1]."
+    elif re.search(r"\b(?:excerpt|visible text|what does (?:the )?(?:notice|notification) say)\b", question, re.IGNORECASE):
+        match = re.search(r"(?im)^InfoCascade visible notification excerpt:\s*(.+)$", evidence)
+        if match:
+            answer = f'The InfoCascade notification excerpt reads: “{match.group(1).strip()}” [1].'
+        else:
+            answer = "The excerpt is not available in the retrieved InfoCascade notification data [1]."
+    elif re.search(r"\b(?:room|venue|location)\b", question, re.IGNORECASE):
+        if not re.search(r"\b(?:room|venue|location)\b", evidence, re.IGNORECASE):
+            answer = "That detail is not available in the retrieved InfoCascade notification data [1]."
+    if answer is None:
+        return None
+    result = _validate_answer({
+        "documents": [first], "answer": answer, "question": question,
+        "current_date": values.get("current_date"),
+    })
+    result.update({
+        "provider": None, "model": None, "latency_seconds": 0.0,
+        "token_usage": None, "attempts": 0, "retry_wait_seconds": 0.0,
+        "error_type": None,
+    })
+    return result
+
+
 def _question_specific_not_found(question: str, sources: Sequence[dict[str, Any]] = ()) -> str:
-    if re.search(r"\b(?:fee|reappear)\b", question, re.IGNORECASE):
+    info_cascade_question = is_infocascade_notification_query(question)
+    if info_cascade_question:
+        message = "I could not verify that detail in the available InfoCascade notification records."
+    elif re.search(r"\b(?:fee|reappear)\b", question, re.IGNORECASE):
         message = "I could not verify that examination-fee detail in the available official notices."
     elif re.search(r"\bdate[ -]?sheet\b", question, re.IGNORECASE):
         message = "I could not verify that date-sheet detail in the available official notices."
@@ -682,5 +747,9 @@ def build_answer_chain(
     )
     return prepared | RunnableBranch(
         (lambda values: not values["documents"], RunnableLambda(_no_evidence)),
+        (
+            lambda values: _deterministic_notification_answer(values) is not None,
+            RunnableLambda(lambda values: _deterministic_notification_answer(values)),
+        ),
         answer,
     )

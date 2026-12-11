@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
+import logging
 from typing import Any
 
 from langchain_core.documents import Document
@@ -11,6 +13,15 @@ from langchain_core.callbacks import CallbackManagerForRetrieverRun
 
 from ingestion.retrieve import retrieve
 from ingestion.retrieval_config import RRF_K, TOP_K
+from ingestion.answer_config import (
+    MODEL_INPUT_EXCLUDED_CATEGORIES,
+    MODEL_INPUT_EXCLUDED_NOTICE_IDS,
+    MODEL_INPUT_EXCLUDED_TITLE_MARKERS,
+    normalize_marker,
+    restricted_notice_patterns,
+)
+
+logger = logging.getLogger(__name__)
 
 
 _FUTURE_INTENT = re.compile(
@@ -75,6 +86,50 @@ _UNRESOLVED_NAMED_SESSION = re.compile(
     r"\b20\d{2}\s*[-\u2013/ ]\s*(?:20)?\d{2}\b[^.?!]{0,40}\bsession\b",
     re.IGNORECASE,
 )
+_INFOCASCADE_NOTIFICATION_INTENT = re.compile(
+    r"\b(?:infocascade|notice|notices|notification|notifications|publisher|published|posted|"
+    r"date[ -]?sheet|reappear|examination\s+form\s+schedule|exam(?:ination)?\s+fee)\b",
+    re.IGNORECASE,
+)
+
+
+def is_infocascade_notification_query(query: str) -> bool:
+    return bool(_INFOCASCADE_NOTIFICATION_INTENT.search(query))
+
+
+def _is_infocascade_notification_row(row: dict[str, Any]) -> bool:
+    source_url = str(row.get("source_url") or "").casefold()
+    content = str(row.get("chunk_text") or "")
+    return (
+        "infocascade notification record" in content.casefold()
+        or source_url.startswith("https://erp.gndec.ac.in/noticeboard/")
+    )
+
+
+def _is_restricted_notification_row(row: dict[str, Any]) -> bool:
+    values = {
+        str(row.get("notice_id") or "").casefold(),
+        normalize_marker(str(row.get("title") or "")),
+        normalize_marker(str(row.get("category") or "")),
+    }
+    return (
+        str(row.get("notice_id") or "").casefold()
+        in {item.casefold() for item in MODEL_INPUT_EXCLUDED_NOTICE_IDS}
+        or any(normalize_marker(item) in values for item in MODEL_INPUT_EXCLUDED_CATEGORIES)
+        or any(normalize_marker(item) in values for item in MODEL_INPUT_EXCLUDED_TITLE_MARKERS)
+        or any(marker in value for marker in restricted_notice_patterns() for value in values)
+    )
+
+
+def _academic_session_keys(text: str) -> set[str]:
+    keys = set()
+    for match in _ACADEMIC_SESSION.finditer(text):
+        start = "jan" if match.group("start").casefold().startswith("jan") else "jul"
+        end = "jun" if match.group("end").casefold().startswith("jun") else "dec"
+        year = match.group("year") or match.group("start_year")
+        if year:
+            keys.add(f"{start}-{end} {year}")
+    return keys
 
 
 def _historical_search_query(query: str) -> str | None:
@@ -201,6 +256,24 @@ def _topic_rank_score(row: dict[str, Any], question: str) -> float:
     title = str(row.get("title") or "").casefold()
     text = str(row.get("chunk_text") or "").casefold()
     score = float(row.get("rrf_score") or 0)
+    query_terms = {
+        term for term in re.findall(r"[a-z0-9]+", question.casefold())
+        if len(term) > 2 and term not in {
+            "what", "when", "where", "which", "who", "the", "for", "from",
+            "about", "tell", "show", "find", "please", "notice", "notices",
+            "infocascade", "published", "posted", "title",
+        }
+    }
+    title_terms = set(re.findall(r"[a-z0-9]+", title))
+    content_terms = set(re.findall(r"[a-z0-9]+", text))
+    if query_terms:
+        score += 0.012 * len(query_terms & title_terms)
+        score += 0.003 * len(query_terms & content_terms)
+    if title and title in question.casefold():
+        score += 0.5
+    requested_date = _requested_publication_date(question)
+    if requested_date and _normalize_publication_date(row.get("published_at")) == requested_date:
+        score += 0.5
     if _DATE_SHEET_INTENT.search(question) and _FINAL_INTENT.search(question):
         if "final" in title and "date sheet" in title:
             score += 0.05
@@ -224,6 +297,49 @@ def _topic_rank_score(row: dict[str, Any], question: str) -> float:
     return score
 
 
+def _requested_publication_date(question: str) -> str | None:
+    """Parse a date only when the wording identifies it as a publication date."""
+    if not re.search(r"\b(?:published|posted|issued|dated)\b", question, re.IGNORECASE):
+        return None
+    month_pattern = r"Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?"
+    match = re.search(
+        rf"\b(?P<month>{month_pattern})\.?\s+(?P<day>\d{{1,2}})(?:st|nd|rd|th)?[,]?\s+(?P<year>20\d{{2}})\b|"
+        rf"\b(?P<day_first>\d{{1,2}})(?:st|nd|rd|th)?\s+(?P<month_first>{month_pattern})\.?[,]?\s+(?P<year_first>20\d{{2}})\b",
+        question, re.IGNORECASE,
+    )
+    if not match:
+        return None
+    month_text = match.group("month") or match.group("month_first")
+    day = match.group("day") or match.group("day_first")
+    year = match.group("year") or match.group("year_first")
+    month = _MONTH_NUMBER.get(month_text[:3].casefold())
+    try:
+        return datetime(int(year), month, int(day)).date().isoformat() if month else None
+    except ValueError:
+        return None
+
+
+def _restrict_to_requested_publication_date(
+    rows: list[dict[str, Any]], question: str
+) -> list[dict[str, Any]]:
+    requested = _requested_publication_date(question)
+    if not requested:
+        return rows
+    return [row for row in rows if _normalize_publication_date(row.get("published_at")) == requested]
+
+
+def _normalize_publication_date(value: Any) -> str | None:
+    if not value:
+        return None
+    text = str(value).strip()
+    for fmt in ("%Y-%m-%d", "%B %d, %Y", "%b %d, %Y", "%B %d %Y", "%b %d %Y"):
+        try:
+            return datetime.strptime(text[:10] if fmt == "%Y-%m-%d" else text, fmt).date().isoformat()
+        except ValueError:
+            continue
+    return None
+
+
 def _merge_results(result_sets: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
     scores: dict[str, float] = {}
     rows_by_chunk: dict[str, dict[str, Any]] = {}
@@ -243,7 +359,16 @@ def _merge_results(result_sets: list[list[dict[str, Any]]]) -> list[dict[str, An
     for key, row in rows_by_chunk.items():
         row["rrf_score"] = scores[key]
         merged.append(row)
-    ranked = sorted(merged, key=lambda row: row["rrf_score"], reverse=True)
+    ranked = sorted(
+        merged,
+        key=lambda row: (
+            -float(row["rrf_score"]),
+            str(row.get("published_at") or ""),
+            str(row.get("title") or "").casefold(),
+            str(row.get("source_url") or ""),
+            str(row.get("notice_id") or ""),
+        ),
+    )
     distinct_notices: list[dict[str, Any]] = []
     seen_notices: set[str] = set()
     for row in ranked:
@@ -303,6 +428,16 @@ class NoticeRetriever(BaseRetriever):
                 semester=calendar_session or self.semester,
             )
             if not isinstance(results, str):  # retrieve returns this for "not found".
+                if is_infocascade_notification_query(query):
+                    results = [row for row in results if _is_infocascade_notification_row(row)]
+                    requested_sessions = _academic_session_keys(query)
+                    if requested_sessions:
+                        results = [
+                            row for row in results
+                            if requested_sessions & _academic_session_keys(
+                                str(row.get("title") or "") + " " + str(row.get("chunk_text") or "")
+                            )
+                        ]
                 if requested_exam_sessions:
                     results = [
                         row for row in results
@@ -316,11 +451,34 @@ class NoticeRetriever(BaseRetriever):
                     ]
                 result_sets.append(results)
         results = result_sets[0] if len(queries) == 1 and result_sets else _merge_results(result_sets)
+        requested_publication_date = _requested_publication_date(query)
+        if requested_publication_date:
+            results = _restrict_to_requested_publication_date(
+                [row for group in result_sets for row in group], query
+            )
+            by_id = {str(row.get("notice_id") or row.get("chunk_id")): row for row in results}
+            results = sorted(
+                by_id.values(),
+                key=lambda row: (
+                    -_topic_rank_score(row, query),
+                    str(row.get("title") or "").casefold(),
+                    str(row.get("notice_id") or ""),
+                ),
+            )[:TOP_K]
         if len(queries) > 1:
-            results = sorted(results, key=lambda row: _topic_rank_score(row, query), reverse=True)
+            results = sorted(results, key=lambda row: (
+                -_topic_rank_score(row, query), str(row.get("title") or "").casefold(),
+                str(row.get("notice_id") or ""),
+            ))
+
+        logger.info(
+            "status=notification_retrieval query_chars=%d query_variants=%d result_count=%d exact_publication_date=%s",
+            len(query), len(queries), len(results), bool(requested_publication_date),
+        )
 
         documents: list[Document] = []
         for row in results:
+            chunk_text = str(row.get("chunk_text") or "")
             metadata: dict[str, Any] = {
                 key: row.get(key)
                 for key in (
@@ -339,7 +497,14 @@ class NoticeRetriever(BaseRetriever):
                 )
                 if row.get(key) is not None
             }
+            if not _is_restricted_notification_row(row):
+                publisher = re.search(r"(?im)^InfoCascade publisher:\s*(.+)$", chunk_text)
+                excerpt = re.search(r"(?im)^InfoCascade visible notification excerpt:\s*(.+)$", chunk_text)
+                if publisher:
+                    metadata["publisher"] = publisher.group(1).strip()
+                if excerpt:
+                    metadata["excerpt"] = excerpt.group(1).strip()
             documents.append(
-                Document(page_content=row.get("chunk_text") or "", metadata=metadata)
+                Document(page_content=chunk_text, metadata=metadata)
             )
         return documents

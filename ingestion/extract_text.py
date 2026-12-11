@@ -129,6 +129,10 @@ def _text_and_pdf_link(notice: dict) -> tuple[str, str | None]:
     html = notice.get("htmlContent") or ""
     soup = BeautifulSoup(html, "html.parser")
     source = notice.get("source") or {}
+    # For notification-only retrieval, InfoCascade's own visible excerpt is
+    # the evidence boundary. Do not fetch the ERP page or linked PDF.
+    if source.get("api_url"):
+        return clean_text(soup.get_text("\n", strip=True)), None
     if source.get("origin") == "gndec_official_page" and html.strip():
         return clean_text(soup.get_text("\n", strip=True)), None
 

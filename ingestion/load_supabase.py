@@ -10,6 +10,7 @@ from typing import Any
 
 import requests
 from dotenv import load_dotenv
+from bs4 import BeautifulSoup
 from ingestion.cache_store import invalidate_notice_cache
 
 
@@ -33,20 +34,34 @@ def _notice_row(notice: dict[str, Any]) -> dict[str, Any] | None:
         raise ValueError(f"Notice with content_hash {content_hash!r} has no notice_id or _id")
 
     text = notice.get("text")
-    source_context = _calendar_search_context(metadata)
-    if isinstance(text, str) and source_context:
-        text = f"{source_context}\n\n{text}"
+    is_infocascade_record = bool(source.get("api_url")) or str(
+        notice.get("url") or source.get("official_notice_url") or ""
+    ).startswith("https://erp.gndec.ac.in/noticeboard/")
+    source_context = "" if is_infocascade_record else _calendar_search_context(metadata)
+    notification_context = _infocascade_notification_context(notice)
+    contexts = [value for value in (notification_context, source_context) if value]
+    if is_infocascade_record:
+        # The InfoCascade card excerpt is the only answer evidence in this flow;
+        # ignore OCR text copied from linked external PDFs/pages.
+        text = notification_context
+    elif contexts:
+        text = "\n\n".join(contexts + ([text] if isinstance(text, str) and text.strip() else []))
 
     row = {
         "notice_id": str(notice_id),
         "title": notice.get("title") or "Untitled notice",
         "source_url": source.get("official_notice_url") or notice.get("source_url") or notice.get("url"),
-        "published_at": notice.get("published_at") or metadata.get("date") or notice.get("date"),
-        "category": notice.get("category", metadata.get("category")),
-        "department": notice.get("department", metadata.get("department")),
-        "semester": notice.get("semester", metadata.get("semester")),
-        "deadline": notice.get("deadline", metadata.get("deadline")),
-        "required_action": notice.get("required_action", metadata.get("required_action")),
+        # For InfoCascade records, only the feed's publication field is a
+        # publication date; OCR metadata may be an event/deadline instead.
+        "published_at": (
+            notice.get("published_at") or notice.get("date")
+            or (None if is_infocascade_record else metadata.get("date"))
+        ),
+        "category": notice.get("category") if is_infocascade_record else notice.get("category", metadata.get("category")),
+        "department": notice.get("department") if is_infocascade_record else notice.get("department", metadata.get("department")),
+        "semester": notice.get("semester") if is_infocascade_record else notice.get("semester", metadata.get("semester")),
+        "deadline": notice.get("deadline") if is_infocascade_record else notice.get("deadline", metadata.get("deadline")),
+        "required_action": notice.get("required_action") if is_infocascade_record else notice.get("required_action", metadata.get("required_action")),
         "content_hash": content_hash,
         "fetched_at": notice.get("fetched_at") or source.get("fetched_at"),
         "review_status": notice.get("review_status") or "needs_review",
@@ -58,6 +73,31 @@ def _notice_row(notice: dict[str, Any]) -> dict[str, Any] | None:
     if row["fetched_at"] is None:
         del row["fetched_at"]  # Let the database's now() default apply.
     return row
+
+
+def _infocascade_notification_context(notice: dict[str, Any]) -> str:
+    """Preserve searchable fields that exist on the InfoCascade feed record."""
+    source = notice.get("source") or {}
+    if not source.get("api_url") and not (notice.get("url") or (notice.get("source") or {}).get("official_notice_url") or "").startswith(
+        "https://erp.gndec.ac.in/noticeboard/"
+    ):
+        return ""
+    parts = ["InfoCascade notification record"]
+    title = notice.get("title")
+    if isinstance(title, str) and title.strip():
+        parts.append(f"InfoCascade title: {title.strip()}")
+    publisher = notice.get("publisher") or notice.get("author")
+    if isinstance(publisher, str) and publisher.strip():
+        parts.append(f"InfoCascade publisher: {publisher.strip()}")
+    published = notice.get("published_at") or notice.get("date")
+    if isinstance(published, str) and published.strip():
+        parts.append(f"InfoCascade publication date: {published.strip()}")
+    excerpt = notice.get("htmlContent")
+    if isinstance(excerpt, str) and excerpt.strip():
+        excerpt_text = BeautifulSoup(excerpt, "html.parser").get_text(" ", strip=True)
+        if excerpt_text:
+            parts.append(f"InfoCascade visible notification excerpt: {excerpt_text}")
+    return "\n".join(parts)
 
 
 def _calendar_search_context(metadata: dict[str, Any]) -> str:
