@@ -39,6 +39,7 @@ WARMUP_ATTEMPTS = 4
 WARMUP_DEADLINE_SECONDS = 240
 MIN_TEXT_LENGTH = int(os.getenv("MIN_NOTICE_TEXT_LENGTH", "40"))
 ALLOWED_SOURCE_DOMAINS = tuple(filter(None, os.getenv("ALLOWED_SOURCE_DOMAINS", "gndec.ac.in").split(",")))
+ACADEMIC_CALENDARS_PATH = Path(__file__).resolve().parent / "academic_calendars.json"
 CURRENT_STAGE = "startup"
 logger = logging.getLogger(__name__)
 
@@ -203,6 +204,27 @@ def fetch_page(session: Any, api_url: str, page: int) -> list[dict[str, Any]]:
     return items
 
 
+def official_academic_calendars() -> list[dict[str, Any]]:
+    """Return curated official GNDEC calendar PDFs as regular ingestion records."""
+    payload = json.loads(ACADEMIC_CALENDARS_PATH.read_text(encoding="utf-8"))
+    fetched_at = datetime.now(timezone.utc).isoformat()
+    return [
+        {
+            "_id": item["notice_id"],
+            "title": item["title"],
+            "date": item["date"],
+            "url": item["source_url"],
+            "htmlContent": "",
+            "source": {
+                "official_notice_url": item["source_url"],
+                "fetched_at": fetched_at,
+                "origin": "official_calendar_seed",
+            },
+        }
+        for item in payload
+    ]
+
+
 def warm_up(session: Any, api_url: str) -> None:
     """Wake the notices API: few attempts, exponential backoff, one overall deadline."""
     started = time.monotonic()
@@ -271,6 +293,10 @@ def run(*, mode: str = "incremental", dry_run: bool = False, max_pages: int | No
                 for n in page_processed
             ):
                 break
+    calendar_sources = official_academic_calendars()
+    fetched.extend(calendar_sources)
+    if mode == "incremental" and calendar_sources:
+        processed_incremental.extend(processor(calendar_sources))
     summary["fetched"] = len(fetched)
     if not completed and mode == "full": summary["warnings"].append("fetch did not reach an empty page before the hard page cap")
     CURRENT_STAGE = "supabase_read_kb_version"

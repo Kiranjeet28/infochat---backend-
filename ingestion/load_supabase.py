@@ -31,6 +31,11 @@ def _notice_row(notice: dict[str, Any]) -> dict[str, Any] | None:
     if notice_id is None:
         raise ValueError(f"Notice with content_hash {content_hash!r} has no notice_id or _id")
 
+    text = notice.get("text")
+    calendar_context = _calendar_search_context(metadata)
+    if isinstance(text, str) and calendar_context:
+        text = f"{calendar_context}\n\n{text}"
+
     row = {
         "notice_id": str(notice_id),
         "title": notice.get("title") or "Untitled notice",
@@ -47,11 +52,36 @@ def _notice_row(notice: dict[str, Any]) -> dict[str, Any] | None:
         "extraction_confidence": notice.get("extraction_confidence"),
         "supersedes_id": notice.get("supersedes_id"),
         "superseded_by": notice.get("superseded_by") or None,
-        "text": notice.get("text"),
+        "text": text,
     }
     if row["fetched_at"] is None:
         del row["fetched_at"]  # Let the database's now() default apply.
     return row
+
+
+def _calendar_search_context(metadata: dict[str, Any]) -> str:
+    """Add source-derived calendar metadata to the searchable notice text."""
+    session = metadata.get("academic_session")
+    academic_year = metadata.get("academic_year")
+    events = metadata.get("calendar_events")
+    details = []
+    if session:
+        details.append(f"Academic session: {session}")
+    if academic_year:
+        details.append(f"Academic year/session year stated by source: {academic_year}")
+    if isinstance(events, list):
+        for event in events:
+            if not isinstance(event, dict):
+                continue
+            name, value = event.get("event"), event.get("event_date")
+            if not name or not isinstance(value, str):
+                continue
+            try:
+                rendered_date = datetime.fromisoformat(value).strftime("%d %B %Y")
+            except ValueError:
+                continue
+            details.append(f"Event: {name}; event date: {rendered_date}")
+    return "Official calendar metadata extracted from this PDF: " + "; ".join(details) + "." if details else ""
 
 
 def read_notice_rows(data_dir: Path = DATA_DIR) -> tuple[list[dict[str, Any]], int, int]:

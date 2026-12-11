@@ -43,13 +43,15 @@ def format_evidence(documents: Sequence[Document]) -> str:
         title = metadata.get("title") or "Untitled notice"
         notice_date = metadata.get("published_at") or "not provided"
         source_url = metadata.get("source_url") or "not provided"
+        semester = metadata.get("semester")
         if _exclude_full_text(document):
             content = _withheld_summary(document)
         else:
             content = document.page_content
+        session_line = f"Academic session: {semester}\n" if semester else ""
         blocks.append(
             f"[{number}]\nNotice: {title}\nNotice date: {notice_date}\n"
-            f"Source: {source_url}\n{content}"
+            f"Source: {source_url}\n{session_line}{content}"
         )
     return "\n\n".join(blocks)
 

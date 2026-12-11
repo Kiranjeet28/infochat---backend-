@@ -23,6 +23,11 @@ _QUESTION_FILLER = re.compile(
     r"should|the|a|an|please|me|about|tell|show|find|give)\b",
     re.IGNORECASE,
 )
+_ACADEMIC_SESSION = re.compile(
+    r"\b(?P<start>jan(?:uary)?|jul(?:y)?)\s*[-–—]\s*"
+    r"(?P<end>jun(?:e)?|dec(?:ember)?)\s*,?\s*(?P<year>20\d{2})\b",
+    re.IGNORECASE,
+)
 
 
 def _historical_search_query(query: str) -> str | None:
@@ -32,6 +37,23 @@ def _historical_search_query(query: str) -> str | None:
     subject = _QUESTION_FILLER.sub(" ", subject)
     subject = re.sub(r"\s+", " ", subject).strip(" \t\r\n?!.,")
     return f"most recent previous {subject}" if subject else None
+
+
+def _calendar_search_query(query: str) -> tuple[str, str] | None:
+    """Build a session-scoped query for a named academic-calendar period."""
+    if not re.search(r"\b(?:academic|calendar|semester)\b", query, re.IGNORECASE):
+        return None
+    match = _ACADEMIC_SESSION.search(query)
+    if not match:
+        return None
+    start, year = match.group("start").casefold(), match.group("year")
+    session = "Jan-June" if start.startswith("jan") else "July-December"
+    normalized_session = f"{session} {year}"
+    return (
+        f"official GNDEC academic calendar session {normalized_session} "
+        "start of semester",
+        normalized_session,
+    )
 
 
 def _merge_results(result_sets: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
@@ -72,13 +94,19 @@ class NoticeRetriever(BaseRetriever):
         history_query = _historical_search_query(query)
         if history_query:
             queries.append(history_query)
+        calendar_query = _calendar_search_query(query)
+        calendar_session = None
+        if calendar_query:
+            search_query, calendar_session = calendar_query
+            if search_query not in queries:
+                queries.append(search_query)
 
         result_sets = []
         for search_query in queries:
             results = retrieve(
                 search_query,
                 department=self.department,
-                semester=self.semester,
+                semester=calendar_session or self.semester,
             )
             if not isinstance(results, str):  # retrieve returns this for "not found".
                 result_sets.append(results)

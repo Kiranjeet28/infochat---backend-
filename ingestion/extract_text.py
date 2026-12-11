@@ -71,6 +71,16 @@ REPLACEMENT_CUE = re.compile(
     r"re-opening|reopening|corrected)\b",
     re.IGNORECASE,
 )
+ACADEMIC_SESSION_PATTERN = re.compile(
+    r"\b(jan(?:uary)?|jul(?:y)?)\s*[-–—]\s*(jun(?:e)?|dec(?:ember)?)"
+    r"\s*,?\s*(20\d{2})\b",
+    re.IGNORECASE,
+)
+CALENDAR_EVENT_DATE_PATTERN = re.compile(
+    r"\b(?P<day>\d{1,2})(?:st|nd|rd|th)?\s+"
+    r"(?P<month>[A-Za-z]+),?\s*(?P<year>20\d{2})\b",
+    re.IGNORECASE,
+)
 
 
 def clean_text(text: str, page_texts: list[str] | None = None) -> str:
@@ -213,6 +223,10 @@ def extract_metadata(notice: dict, text: str) -> dict:
         "required_action": notice.get("required_action"),
     }
     source = "\n".join(value for value in (notice.get("title", ""), text) if value)
+    calendar_metadata = _academic_calendar_metadata(notice.get("title", ""), text)
+    metadata.update(calendar_metadata)
+    if calendar_metadata.get("academic_session"):
+        metadata["semester"] = calendar_metadata["academic_session"]
     sentences = [
         line.strip()
         for line in re.split(r"(?<=[!?])\s+|(?<!\d)\.(?!\d)\s+|\n+", source)
@@ -264,10 +278,59 @@ def extract_metadata(notice: dict, text: str) -> dict:
     return metadata
 
 
+def _academic_calendar_metadata(title: str, text: str) -> dict:
+    """Extract session and dated calendar events only from an academic calendar."""
+    source = f"{title}\n{text}"
+    if not re.search(r"\bacademic\s+calendar\b", source, re.IGNORECASE):
+        return {}
+
+    session_match = ACADEMIC_SESSION_PATTERN.search(source)
+    if not session_match:
+        return {}
+
+    start_month, end_month, session_year = session_match.groups()
+    session = (
+        "Jan-June" if start_month.casefold().startswith("jan")
+        else "July-December"
+    )
+    metadata = {
+        "academic_session": f"{session} {session_year}",
+        # Preserve only the year explicitly named by the session; do not infer
+        # a multi-year academic-year range from a January-June session.
+        "academic_year": session_year,
+        "calendar_events": [],
+    }
+
+    start_event = re.search(r"\bstart\s+of\s+semester\b", text, re.IGNORECASE)
+    if start_event:
+        nearby_text = text[start_event.end() : start_event.end() + 180]
+        date_match = CALENDAR_EVENT_DATE_PATTERN.search(nearby_text)
+        if date_match:
+            try:
+                day = int(date_match.group("day"))
+                month = datetime.strptime(date_match.group("month"), "%B").month
+            except ValueError:
+                try:
+                    month = datetime.strptime(date_match.group("month"), "%b").month
+                    day = int(date_match.group("day"))
+                except ValueError:
+                    month = 0
+            if month:
+                event_date = datetime(
+                    int(date_match.group("year")), month, day
+                ).date().isoformat()
+                metadata["calendar_events"].append(
+                    {"event": "Start of Semester", "event_date": event_date}
+                )
+    return metadata
+
+
 def _infer_category(title: str, text: str) -> str | None:
     """Infer a broad category when the source record does not supply one."""
     def match_category(value: str) -> str | None:
         source = value.casefold().replace("_", " ")
+        if re.search(r"\bacademic\s+calendar\b", source):
+            return "Academics"
         if re.search(r"\b(?:examinations?|exams?|results?|date sheet|centres?|centers?)\b", source):
             return "Examinations"
         if re.search(r"\b(?:readmission|struck[ -]?off)\b", source):
@@ -324,7 +387,7 @@ def validate_notice(notice: dict) -> dict:
     else:
         flags.append("missing_official_notice_url")
 
-    if source.get("api_url"):
+    if source.get("api_url") or source.get("origin") == "official_calendar_seed":
         score += 0.04
     else:
         flags.append("missing_api_url")

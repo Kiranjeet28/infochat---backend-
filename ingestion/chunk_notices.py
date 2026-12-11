@@ -21,7 +21,7 @@ REQUEST_TIMEOUT_SECONDS = 30
 CHUNK_SIZE_TOKENS = 400
 CHUNK_OVERLAP_TOKENS = 50
 EMBEDDING_DIMENSIONS = 384
-INDEX_VERSION = "notices-v1-rcs400-overlap50-minilm384"
+INDEX_VERSION = "notices-v2-calendar-context-rcs400-overlap50-minilm384"
 
 
 def _credentials() -> tuple[str, dict[str, str]]:
