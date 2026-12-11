@@ -282,6 +282,7 @@ class RetrievalAndRoutingTests(unittest.TestCase):
     def test_academic_calendar_queries_are_filtered_to_the_named_session(self):
         questions = (
             ("When does the Jan-June 2026 academic semester start?", "Jan-June 2026"),
+            ("What are the Jan-June 2026 session dates?", "Jan-June 2026"),
             ("Does the Jan-June 2026 calendar say the date is 12 January 2025?", "Jan-June 2026"),
             ("When does the Jan-June 2025 academic semester start?", "Jan-June 2025"),
         )
@@ -296,6 +297,7 @@ class RetrievalAndRoutingTests(unittest.TestCase):
                         "chunk_text": "Start of Semester 12 January",
                         "notice_id": "calendar",
                         "title": f"Academic Calendar for Session {expected_session}",
+                        "semester": expected_session,
                     }]
                 return "not found"
 

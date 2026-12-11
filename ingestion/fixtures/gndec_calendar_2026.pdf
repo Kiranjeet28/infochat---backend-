@@ -1,0 +1,2 @@
+%PDF-1.4
+Mock PDF fixture; pdfplumber is replaced with extracted page text in unit tests.

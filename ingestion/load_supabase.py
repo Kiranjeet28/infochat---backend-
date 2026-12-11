@@ -33,9 +33,9 @@ def _notice_row(notice: dict[str, Any]) -> dict[str, Any] | None:
         raise ValueError(f"Notice with content_hash {content_hash!r} has no notice_id or _id")
 
     text = notice.get("text")
-    calendar_context = _calendar_search_context(metadata)
-    if isinstance(text, str) and calendar_context:
-        text = f"{calendar_context}\n\n{text}"
+    source_context = _calendar_search_context(metadata)
+    if isinstance(text, str) and source_context:
+        text = f"{source_context}\n\n{text}"
 
     row = {
         "notice_id": str(notice_id),
@@ -61,11 +61,21 @@ def _notice_row(notice: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def _calendar_search_context(metadata: dict[str, Any]) -> str:
-    """Add source-derived calendar metadata to the searchable notice text."""
+    """Keep official GNDEC provenance and calendar facts searchable without schema changes."""
     session = metadata.get("academic_session")
     academic_year = metadata.get("academic_year")
     events = metadata.get("calendar_events")
     details = []
+    for label, key in (
+        ("Official source page", "source_page_url"),
+        ("Official PDF", "pdf_url"),
+        ("Source fetched at", "fetched_at"),
+        ("Source indexed at", "indexed_at"),
+        ("Publication or revision date", "publication_date"),
+    ):
+        value = metadata.get(key)
+        if isinstance(value, str) and value.strip():
+            details.append(f"{label}: {value.strip()}")
     if session:
         details.append(f"Academic session: {session}")
     if academic_year:
@@ -82,7 +92,7 @@ def _calendar_search_context(metadata: dict[str, Any]) -> str:
             except ValueError:
                 continue
             details.append(f"Event: {name}; event date: {rendered_date}")
-    return "Official calendar metadata extracted from this PDF: " + "; ".join(details) + "." if details else ""
+    return "Official GNDEC source metadata: " + "; ".join(details) + "." if details else ""
 
 
 def read_notice_rows(data_dir: Path = DATA_DIR) -> tuple[list[dict[str, Any]], int, int]:

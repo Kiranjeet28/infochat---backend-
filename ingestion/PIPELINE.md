@@ -8,7 +8,7 @@ The pipeline exits with code `2` when ingestion completes with warnings; the wor
 
 To run manually, open **Actions → CascadeIQ ingestion → Run workflow** and review the mode and dry-run inputs before starting; the defaults are full mode and writes enabled. The pipeline summary JSON is uploaded as a seven day artifact; the step summary contains counts and review reason codes by notice ID. Warnings explain an incomplete fetch or a skipped full mode withdrawal (fetch incomplete, threshold exceeded, or missing `withdrawn` column).
 
-For local dry run, set the three values in the process environment or in `backend/.env`. Include `SAFE_FETCH_ALLOWED_HOSTS=gndec.ac.in` when retrieving the curated calendar PDFs, then run from the repository root:
+For local dry run, set the three values in the process environment or in `backend/.env`. Include `SAFE_FETCH_ALLOWED_HOSTS=gndec.ac.in` to retrieve official GNDEC calendar and holiday pages and their linked documents, then run from the repository root:
 
 ```powershell
 python .\ingestion\run_pipeline.py --mode incremental --dry-run
@@ -23,22 +23,26 @@ Successfully embedded chunk rows include `embedding_status="succeeded"` and
 HTTP failures log only the status and PostgREST error code, not credentials or
 response bodies.
 
-## Official academic calendars
+## Official academic calendars and holidays
 
-`academic_calendars.json` is a small allowlisted set of official GNDEC PDF
-sources. The regular ingestion run fetches and processes these records alongside
-the notices API; they use the same PDF size/type checks, review gate, chunker,
-and Supabase indexing path. Keep each entry's publication date and source URL
-verified against the linked official PDF.
+Each regular ingestion run fetches the GNDEC academic-calendar index and
+holidays page, discovers a bounded number of relevant linked records, and
+processes their pages and PDFs through the same safe-fetch, extraction, review,
+chunking, and indexing flow as notices. The fetch allowlist is restricted to
+GNDEC domains, and source-page failures are recorded without replacing an
+already indexed successful copy. A failed official-page refresh also prevents
+full-mode withdrawal based on that incomplete source scan.
 
-Calendar extraction records the named session in the existing `semester` field,
-the year stated by the session (without inferring a multi-year range), and
-recognized event/date pairs. A source-derived metadata line is stored with the
-PDF text so the year and event are available to both full-text and embedding
-search without a database schema change. Queries naming a Jan-June or
-July-December session also use an exact session filter. Retrieval does not apply
-a publication-age cutoff: an older calendar remains eligible for its named
-session unless it is superseded or withdrawn.
+Calendar metadata records the named session, stated year, source page, direct
+PDF URL, publication/revision date when available, and fetch/index timestamps.
+This provenance is stored in the indexed text and existing notice columns, so no
+database schema change is needed. A question naming a Jan-June or
+July-December session is filtered to that exact session; old official calendars
+remain eligible for their requested session rather than being rejected by age.
+If the session or requested detail is unavailable, the answer abstains and
+links the academic-calendar index. Holiday answers use only indexed official
+holiday evidence; unavailable/future information links the official holidays
+page without estimating dates.
 
 The golden set includes verified Jan-June 2025 and Jan-June 2026 start-date
 checks; these facts were confirmed from the official PDF URLs in each case.

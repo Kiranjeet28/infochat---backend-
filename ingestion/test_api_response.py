@@ -192,6 +192,33 @@ class ApiResponseTests(unittest.TestCase):
             response.answer,
         )
 
+    def test_calendar_fallback_does_not_append_unrelated_notice_date(self):
+        answer = (
+            "I could not find a published calendar for Jan-June 2028 in the available "
+            "official calendars. Check the academic-calendar index for updates."
+        )
+        with patch.object(
+            api,
+            "_data_as_of",
+            return_value={"latest_notice_date": "2026-11-05"},
+        ):
+            response = self.call_api({
+                "answer": answer,
+                "sources": [{
+                    "notice_id": "gndec-academic-calendar-index",
+                    "title": "GNDEC academic-calendar index",
+                    "published_at": None,
+                    "source_url": "https://www.gndec.ac.in/?q=node/23",
+                }],
+                "status": "not_found",
+                "citations_valid": None,
+            })
+
+        self.assertEqual(response.answer, answer)
+        self.assertEqual(
+            response.sources[0].source_url, "https://www.gndec.ac.in/?q=node/23"
+        )
+
     def test_ai_unavailable_and_invalid_citation_keep_related_sources(self):
         for status in ("ai_unavailable", "invalid_citation"):
             with self.subTest(status=status):

@@ -25,6 +25,7 @@ from ingestion.compat_uuid_utils import ensure_uuid_utils  # noqa: E402
 ensure_uuid_utils()
 from ingestion.embedding_config import EMBEDDING_MODEL, EMBEDDING_CACHE_DIR, create_embedding_model  # noqa: E402
 from ingestion.extract_text import process_notices, link_notice_versions  # noqa: E402
+from ingestion.gndec_sources import scrape_gndec_sources  # noqa: E402
 from ingestion.safe_fetch import JSON_TYPES, MAX_TEXT_BYTES, safe_get  # noqa: E402
 from ingestion.cache_store import bump_kb_version, read_kb_version  # noqa: E402
 from ingestion.chunk_notices import (  # noqa: E402
@@ -39,7 +40,6 @@ WARMUP_ATTEMPTS = 4
 WARMUP_DEADLINE_SECONDS = 240
 MIN_TEXT_LENGTH = int(os.getenv("MIN_NOTICE_TEXT_LENGTH", "40"))
 ALLOWED_SOURCE_DOMAINS = tuple(filter(None, os.getenv("ALLOWED_SOURCE_DOMAINS", "gndec.ac.in").split(",")))
-ACADEMIC_CALENDARS_PATH = Path(__file__).resolve().parent / "academic_calendars.json"
 CURRENT_STAGE = "startup"
 logger = logging.getLogger(__name__)
 
@@ -68,7 +68,8 @@ def decide_review_status(notice: dict[str, Any], *, duplicate_hash: bool = False
         reasons.append("source_domain_not_allowed")
     date_values = (notice.get("published_at"), notice.get("date"), (notice.get("metadata") or {}).get("date"))
     published = next((parsed for value in date_values if (parsed := _parse_publication_date(value)) is not None), None)
-    if published is None:
+    official_gndec_source = (notice.get("source") or {}).get("origin") == "gndec_official_page"
+    if published is None and not official_gndec_source:
         reasons.append("published_at_invalid")
     elif published > datetime.now(timezone.utc):
         reasons.append("published_at_in_future")
@@ -141,7 +142,7 @@ class RestStore:
         return response
 
     def known(self) -> list[dict[str, Any]]:
-        response = self.request("GET", "notices", params={"select":"notice_id,content_hash,title,category,department,semester,published_at,review_status,superseded_by", "limit":10000})
+        response = self.request("GET", "notices", params={"select":"notice_id,content_hash,title,category,department,semester,published_at,source_url,fetched_at,review_status,superseded_by", "limit":10000})
         return response.json()
 
     def chunked_notice_ids(self) -> set[str]:
@@ -156,6 +157,15 @@ class RestStore:
             self.request("POST", "notices", params={"on_conflict":"content_hash"}, headers={**self.headers,"Prefer":"resolution=ignore-duplicates,return=minimal"}, json=row)
         else:
             self.request("PATCH", "notices", params={"notice_id":f"eq.{row['notice_id']}"}, headers={**self.headers,"Prefer":"return=minimal"}, json=row)
+
+    def refresh_fetched_at(self, notice_id: str, fetched_at: str) -> None:
+        self.request(
+            "PATCH",
+            "notices",
+            params={"notice_id": f"eq.{notice_id}"},
+            headers={**self.headers, "Prefer": "return=minimal"},
+            json={"fetched_at": fetched_at},
+        )
 
     def delete_chunks(self, notice_id: str) -> None:
         self.request("DELETE", "chunks", params={"notice_id":f"eq.{notice_id}"})
@@ -204,25 +214,52 @@ def fetch_page(session: Any, api_url: str, page: int) -> list[dict[str, Any]]:
     return items
 
 
-def official_academic_calendars() -> list[dict[str, Any]]:
-    """Return curated official GNDEC calendar PDFs as regular ingestion records."""
-    payload = json.loads(ACADEMIC_CALENDARS_PATH.read_text(encoding="utf-8"))
-    fetched_at = datetime.now(timezone.utc).isoformat()
-    return [
-        {
-            "_id": item["notice_id"],
-            "title": item["title"],
-            "date": item["date"],
-            "url": item["source_url"],
-            "htmlContent": "",
-            "source": {
-                "official_notice_url": item["source_url"],
-                "fetched_at": fetched_at,
-                "origin": "official_calendar_seed",
-            },
-        }
-        for item in payload
-    ]
+def official_gndec_sources() -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Discover calendar and holiday page records for the regular ingestion path."""
+    return scrape_gndec_sources()
+
+
+def _reuse_known_source_ids(
+    sources: list[dict[str, Any]],
+    known_rows: list[dict[str, Any]],
+) -> None:
+    """Keep stable database IDs when a discovered official URL already exists."""
+    known_by_url = {
+        _source_url_key(str(row["source_url"])): str(row["notice_id"])
+        for row in known_rows
+        if row.get("source_url") and row.get("notice_id")
+    }
+    for source_record in sources:
+        source = source_record.get("source") or {}
+        url = source.get("official_notice_url") or source_record.get("url")
+        if not isinstance(url, str):
+            continue
+        known_id = known_by_url.get(_source_url_key(url))
+        if known_id:
+            source_record["_id"] = known_id
+
+
+def _source_url_key(url: str) -> tuple[str, str, str, str]:
+    parsed = urlparse(url)
+    return (
+        parsed.scheme.casefold(),
+        (parsed.hostname or "").casefold(),
+        parsed.path,
+        parsed.query,
+    )
+
+
+def _stamp_indexed_at(notices: list[dict[str, Any]]) -> None:
+    indexed_at = datetime.now(timezone.utc).isoformat()
+    for notice in notices:
+        if notice.get("ingestion_status") == "failed":
+            continue
+        source = dict(notice.get("source") or {})
+        source["indexed_at"] = indexed_at
+        notice["source"] = source
+        metadata = dict(notice.get("metadata") or {})
+        metadata["indexed_at"] = indexed_at
+        notice["metadata"] = metadata
 
 
 def warm_up(session: Any, api_url: str) -> None:
@@ -264,7 +301,7 @@ def run(*, mode: str = "incremental", dry_run: bool = False, max_pages: int | No
     api_url = api_url or os.environ["NOTICES_API_URL"]
     session = session or requests.Session()
     pages_cap = max_pages or (5 if mode == "incremental" else 200)
-    summary: dict[str, Any] = {"mode":mode,"dry_run":dry_run,"fetched":0,"new":0,"changed":0,"unchanged":0,"superseded":0,"needs_review":{},"length_only":[],"failed":0,"failed_notices":{},"chunks_written":0,"embeddings_written":0,"kb_version_before":None,"kb_version_after":None,"cache_entries_invalidated":0,"warnings":[],"duration_seconds":0}
+    summary: dict[str, Any] = {"mode":mode,"dry_run":dry_run,"fetched":0,"new":0,"changed":0,"unchanged":0,"superseded":0,"needs_review":{},"length_only":[],"failed":0,"failed_notices":{},"source_refresh_failures":[],"chunks_written":0,"embeddings_written":0,"kb_version_before":None,"kb_version_after":None,"cache_entries_invalidated":0,"warnings":[],"duration_seconds":0}
     CURRENT_STAGE = "notices_api_warmup"
     warm_up(session, api_url)
     if store is None:
@@ -293,16 +330,33 @@ def run(*, mode: str = "incremental", dry_run: bool = False, max_pages: int | No
                 for n in page_processed
             ):
                 break
-    calendar_sources = official_academic_calendars()
-    fetched.extend(calendar_sources)
-    if mode == "incremental" and calendar_sources:
-        processed_incremental.extend(processor(calendar_sources))
+    try:
+        official_sources, source_failures = official_gndec_sources()
+    except Exception as error:
+        official_sources, source_failures = [], [
+            {"source_page": "official_gndec_pages", "error_type": type(error).__name__}
+        ]
+    summary["source_refresh_failures"] = source_failures
+    source_refresh_failed = bool(source_failures)
+    if source_refresh_failed:
+        summary["warnings"].append("one or more official GNDEC pages could not be refreshed")
+        for failure in source_failures:
+            logger.warning(
+                "status=official_source_refresh_failed source=%s error_type=%s",
+                failure.get("source_page", "official_gndec_page"),
+                failure.get("error_type", "FetchError"),
+            )
+    _reuse_known_source_ids(official_sources, known_rows)
+    fetched.extend(official_sources)
+    if mode == "incremental" and official_sources:
+        processed_incremental.extend(processor(official_sources))
     summary["fetched"] = len(fetched)
     if not completed and mode == "full": summary["warnings"].append("fetch did not reach an empty page before the hard page cap")
     CURRENT_STAGE = "supabase_read_kb_version"
     summary["kb_version_before"] = store.version()
     CURRENT_STAGE = "notice_extraction_and_review"
     processed = processed_incremental if mode == "incremental" else processor(fetched)
+    _stamp_indexed_at(processed)
     if mode == "incremental" and processed:
         CURRENT_STAGE = "version_linking"
         # The linker compares extracted notices with lightweight stored metadata;
@@ -331,6 +385,8 @@ def run(*, mode: str = "incremental", dry_run: bool = False, max_pages: int | No
         processed = [linked_by_id.get(str(n.get("_id", n.get("notice_id"))), n) for n in processed]
     changed_ids: set[str] = set()
     changed_notices: list[tuple[dict[str, Any], bool]] = []
+    refresh_timestamps: list[tuple[str, str]] = []
+    failed_source_ids: set[str] = set()
     seen_hashes: set[str] = set(existing_hashes)
     source_ids: set[str] = set()
     for notice in processed:
@@ -341,6 +397,7 @@ def run(*, mode: str = "incremental", dry_run: bool = False, max_pages: int | No
             continue
         if notice.get("ingestion_status") == "failed":
             summary["failed"] += 1
+            failed_source_ids.add(notice_id)
             status = notice.get("extraction_status")
             failure_code = {
                 "needs_ocr": "needs_ocr",
@@ -363,6 +420,10 @@ def run(*, mode: str = "incremental", dry_run: bool = False, max_pages: int | No
         if reasons: summary["needs_review"][notice_id] = reasons
         if prior and prior.get("content_hash") == notice.get("content_hash"):
             summary["unchanged"] += 1
+            source = notice.get("source") or {}
+            fetched_at = source.get("fetched_at") or notice.get("fetched_at")
+            if source.get("origin") == "gndec_official_page" and fetched_at:
+                refresh_timestamps.append((notice_id, str(fetched_at)))
             # Preserve a hand-set review decision for identical content.
             if notice_id not in chunked_notice_ids:
                 changed_notices.append((notice, False))
@@ -410,6 +471,10 @@ def run(*, mode: str = "incremental", dry_run: bool = False, max_pages: int | No
         if dry_run: continue
         CURRENT_STAGE = "supabase_write_notices"
         store.persist_notice(_row(notice), is_new)
+    if not dry_run and hasattr(store, "refresh_fetched_at"):
+        for notice_id, fetched_at in refresh_timestamps:
+            CURRENT_STAGE = "supabase_refresh_source_freshness"
+            store.refresh_fetched_at(notice_id, fetched_at)
     if not dry_run:
         CURRENT_STAGE = "supabase_delete_old_chunks"
         for notice, _ in changed_notices:
@@ -422,8 +487,9 @@ def run(*, mode: str = "incremental", dry_run: bool = False, max_pages: int | No
             if not dry_run: store.mark_superseded(str(older), str(notice.get("_id", notice.get("notice_id"))))
     if mode == "full":
         CURRENT_STAGE = "full_run_withdrawal_check"
-        missing = set(known) - source_ids
+        missing = set(known) - source_ids - failed_source_ids
         if not completed: summary["warnings"].append("withdrawal skipped: fetch was incomplete")
+        elif source_refresh_failed: summary["warnings"].append("withdrawal skipped: official source refresh failed")
         elif len(missing) > 5 or (known and len(missing) / len(known) > .10): summary["warnings"].append("withdrawal skipped: missing count exceeds 5 or 10 percent threshold")
         elif not store.withdrawn_available(): summary["warnings"].append("withdrawal skipped: notices.withdrawn column is missing")
         elif missing:

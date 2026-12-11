@@ -93,7 +93,8 @@ def validate_url(url: str, allowed: list[str]) -> None:
 def safe_get(url: str, *, allowed_content_types: tuple[str, ...], max_bytes: int,
              timeout: tuple[float, float] = (10, 60), max_redirects: int = 5,
              deadline_seconds: float | None = None, session=None, params=None,
-             extra_allowed_hosts: tuple[str, ...] = ()) -> requests.Response:
+             extra_allowed_hosts: tuple[str, ...] = (),
+             restrict_to_hosts: tuple[str, ...] = ()) -> requests.Response:
     """GET with https/host/IP checks on every hop, a byte cap, a content-type allowlist and a deadline.
 
     Residual risk: DNS is resolved for the check and again by requests, so a rebinding
@@ -113,6 +114,10 @@ def safe_get(url: str, *, allowed_content_types: tuple[str, ...], max_bytes: int
     getter = session.get if session is not None else requests.get
     current, query = url, params
     for _ in range(max_redirects + 1):
+        if restrict_to_hosts and not _host_allowed(
+            urlparse(current).hostname or "", [host.lower() for host in restrict_to_hosts]
+        ):
+            raise HostNotAllowedError("redirect host is outside the restricted allowlist")
         validate_url(current, allowed)
         left = remaining()
         connect, read = timeout

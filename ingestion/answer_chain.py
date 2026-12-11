@@ -199,9 +199,34 @@ _ANSWER_DATE_PATTERNS = _DATE_PATTERNS + (
     _NUMERIC_DATE_PATTERN,
     _ISO_DATE_PATTERN,
 )
+_YEARLESS_DATE_PATTERNS = (
+    re.compile(
+        rf"\b(?P<day>\d{{1,2}})(?:st|nd|rd|th)?\s+"
+        rf"(?P<month>{_MONTH_PATTERN})\b(?!\s*,?\s*20\d{{2}})",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        rf"\b(?P<month>{_MONTH_PATTERN})\s+"
+        r"(?P<day>\d{1,2})(?:st|nd|rd|th)?\b(?!\s*,?\s*20\d{2})",
+        re.IGNORECASE,
+    ),
+)
 _NEGATED_DATE_PREFIX = re.compile(
     r"(?:\bnot\b|\brather\s+than\b|\binstead\s+of\b|\bdoes\s+not\s+say\b)"
     r"(?:\s+the)?\s*$",
+    re.IGNORECASE,
+)
+_HOLIDAY_QUESTION = re.compile(r"\b(?:holiday|holidays|vacation|vacations)\b", re.IGNORECASE)
+_ACADEMIC_QUESTION = re.compile(
+    r"\b(?:academic|calendar|semester|term|session)\b", re.IGNORECASE
+)
+_FUTURE_QUESTION = re.compile(
+    r"\b(?:next|upcoming|forthcoming|future|will|when\s+is\s+the\s+next)\b",
+    re.IGNORECASE,
+)
+_ACADEMIC_SESSION_QUESTION = re.compile(
+    r"\b(?P<start>jan(?:uary)?|jul(?:y)?)\s*[-–—]\s*"
+    r"(?P<end>jun(?:e)?|dec(?:ember)?)\s*,?\s*(?P<year>20\d{2})\b",
     re.IGNORECASE,
 )
 
@@ -239,8 +264,33 @@ def _date_values(text: str) -> set[date]:
     return values
 
 
-def _answer_dates_supported(answer: str, documents: Sequence[Document]) -> bool:
+def _yearless_date_values(text: str) -> set[tuple[int, int]]:
+    values: set[tuple[int, int]] = set()
+    for pattern in _YEARLESS_DATE_PATTERNS:
+        for match in pattern.finditer(text):
+            month = _MONTH_NUMBER[match.group("month").casefold()[:3]]
+            day = int(match.group("day"))
+            try:
+                date(2000, month, day)
+            except ValueError:
+                continue
+            values.add((month, day))
+    return values
+
+
+def _answer_dates_supported(
+    answer: str,
+    documents: Sequence[Document],
+    question: str = "",
+) -> bool:
     """Require each asserted answer date to occur in evidence it cites."""
+    future_year_requested = any(
+        int(year) > date.today().year for year in re.findall(r"\b20\d{2}\b", question)
+    )
+    future_official_schedule_question = bool(
+        (_HOLIDAY_QUESTION.search(question) or _ACADEMIC_QUESTION.search(question))
+        and (_FUTURE_QUESTION.search(question) or future_year_requested)
+    )
     for sentence in re.split(r"(?<=[!?])\s+|(?<=[.])\s+(?=[A-Z])", answer):
         citations, syntax_valid = extract_citations(sentence)
         if not syntax_valid:
@@ -258,6 +308,8 @@ def _answer_dates_supported(answer: str, documents: Sequence[Document]) -> bool:
             if _NEGATED_DATE_PREFIX.search(sentence[max(0, match.start() - 48) : match.start()]):
                 continue
             value = _date_values(match.group(0))
+            if future_official_schedule_question and value and min(value) < date.today():
+                return False
             if not value or not any(
                 value & _date_values(
                     document.page_content
@@ -267,6 +319,34 @@ def _answer_dates_supported(answer: str, documents: Sequence[Document]) -> bool:
                 for document in cited_documents
             ):
                 return False
+        for pattern in _YEARLESS_DATE_PATTERNS:
+            for match in pattern.finditer(sentence):
+                if _NEGATED_DATE_PREFIX.search(
+                    sentence[max(0, match.start() - 48) : match.start()]
+                ):
+                    continue
+                month = _MONTH_NUMBER[match.group("month").casefold()[:3]]
+                day = int(match.group("day"))
+                if future_official_schedule_question:
+                    return False
+                if not any(
+                    (month, day)
+                    in _yearless_date_values(
+                        document.page_content
+                        + " "
+                        + str(document.metadata.get("published_at") or "")
+                    )
+                    | {
+                        (event_date.month, event_date.day)
+                        for event_date in _date_values(
+                            document.page_content
+                            + " "
+                            + str(document.metadata.get("published_at") or "")
+                        )
+                    }
+                    for document in cited_documents
+                ):
+                    return False
     return True
 
 
@@ -274,6 +354,7 @@ def _validate_answer(values: dict[str, Any]) -> dict[str, Any]:
     """Reject answers without citations or with citations outside retrieved evidence."""
     documents: Sequence[Document] = values["documents"]
     answer = normalize_answer(str(values["answer"]))
+    question = str(values.get("question") or "")
     citations, syntax_valid = extract_citations(answer)
     sources = [
         {
@@ -298,7 +379,7 @@ def _validate_answer(values: dict[str, Any]) -> dict[str, Any]:
         }
     valid = bool(citations) and syntax_valid and all(
         1 <= number <= len(documents) for number in citations
-    ) and _answer_dates_supported(answer, documents)
+    ) and _answer_dates_supported(answer, documents, question)
     return {
         "answer": answer if valid else FRIENDLY_INVALID_CITATION_MESSAGE,
         "sources": sources,
@@ -313,7 +394,11 @@ def _validate_generation(values: dict[str, Any]) -> dict[str, Any]:
     documents: Sequence[Document] = values["documents"]
     status = generation.get("status")
     if status == "generated":
-        validated = _validate_answer({"documents": documents, "answer": generation.get("text", "")})
+        validated = _validate_answer({
+            "documents": documents,
+            "answer": generation.get("text", ""),
+            "question": values.get("question", ""),
+        })
         if validated["status"] == "redirect":
             return {
                 **validated,
@@ -321,6 +406,15 @@ def _validate_generation(values: dict[str, Any]) -> dict[str, Any]:
                     "provider", "model", "latency_seconds", "token_usage", "attempts",
                     "retry_wait_seconds", "error_type",
                 )},
+            }
+        fallback = _official_source_fallback(str(values.get("question") or ""))
+        if fallback and validated["status"] in {
+            "invalid_citation", "not_found_model", "not_found_retrieval"
+        }:
+            validated = {
+                **validated,
+                "answer": fallback["answer"],
+                "sources": [fallback["source"]],
             }
     else:
         sources = [
@@ -349,6 +443,21 @@ def _validate_generation(values: dict[str, Any]) -> dict[str, Any]:
 
 
 def _no_evidence(values: dict[str, Any]) -> dict[str, Any]:
+    fallback = _official_source_fallback(str(values.get("question") or ""))
+    if fallback:
+        return {
+            "answer": fallback["answer"],
+            "sources": [fallback["source"]],
+            "status": "not_found_retrieval",
+            "citations_valid": None,
+            "provider": None,
+            "model": None,
+            "latency_seconds": 0.0,
+            "token_usage": None,
+            "attempts": 0,
+            "retry_wait_seconds": 0.0,
+            "error_type": None,
+        }
     return {
         "answer": FRIENDLY_NOT_FOUND_MESSAGE,
         "sources": [],
@@ -362,6 +471,48 @@ def _no_evidence(values: dict[str, Any]) -> dict[str, Any]:
         "retry_wait_seconds": 0.0,
         "error_type": None,
     }
+
+
+def _official_source_fallback(question: str) -> dict[str, Any] | None:
+    if _HOLIDAY_QUESTION.search(question):
+        return {
+            "answer": (
+                "This holiday information is not currently listed in the available "
+                "official GNDEC information. Check the holidays page for updates."
+            ),
+            "source": {
+                "notice_id": "gndec-holidays-page",
+                "title": "GNDEC holidays page",
+                "published_at": None,
+                "source_url": "https://gndec.ac.in/?q=holidays",
+                "content_hash": None,
+            },
+        }
+    if _ACADEMIC_QUESTION.search(question):
+        session_match = _ACADEMIC_SESSION_QUESTION.search(question)
+        if session_match:
+            start = "Jan-June" if session_match.group("start").casefold().startswith("jan") else "July-December"
+            session = f"{start} {session_match.group('year')}"
+            answer = (
+                f"I could not find a published calendar for {session} in the available official calendars. "
+                "Check the academic-calendar index for updates."
+            )
+        else:
+            answer = (
+                "I could not find that detail in the available official academic calendars. "
+                "Check the academic-calendar index for updates."
+            )
+        return {
+            "answer": answer,
+            "source": {
+                "notice_id": "gndec-academic-calendar-index",
+                "title": "GNDEC academic-calendar index",
+                "published_at": None,
+                "source_url": "https://www.gndec.ac.in/?q=node/23",
+                "content_hash": None,
+            },
+        }
+    return None
 
 
 def build_answer_chain(

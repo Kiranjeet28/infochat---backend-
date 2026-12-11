@@ -73,8 +73,8 @@ class RunPipelineOfflineTests(unittest.TestCase):
         patcher = patch("ingestion.safe_fetch._getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 0))])
         patcher.start()
         self.addCleanup(patcher.stop)
-        self.calendar_loader = pipeline.official_academic_calendars
-        calendars = patch.object(pipeline, "official_academic_calendars", return_value=[])
+        self.official_loader = pipeline.official_gndec_sources
+        calendars = patch.object(pipeline, "official_gndec_sources", return_value=([], []))
         calendars.start()
         self.addCleanup(calendars.stop)
 
@@ -138,17 +138,39 @@ class RunPipelineOfflineTests(unittest.TestCase):
             _, summary=pipeline.run(mode="full",max_pages=3,api_url="https://api.example.test",store=store,session=api,processor=processed,embedder_factory=FakeEmbedder)
         self.assertEqual(api.calls,[1,2]); self.assertTrue(summary["fetched"])
 
-    def test_curated_official_calendars_enter_the_normal_ingestion_path(self):
+    def test_discovered_official_sources_enter_the_normal_ingestion_path(self):
         api = FakeAPI({1: []})
         store = FakeStore()
         processed_titles = []
+        discovered = [
+            {
+                "_id": "calendar-2026",
+                "title": "Academic Calendar Jan-June 2026",
+                "url": "https://gndec.ac.in/calendar-2026.pdf",
+            },
+            {
+                "_id": "holidays",
+                "title": "GNDEC holidays page",
+                "url": "https://gndec.ac.in/?q=holidays",
+            },
+        ]
 
         def capture(items):
             processed_titles.extend(item["title"] for item in items)
             return processed(items)
 
-        with patch.object(pipeline, "official_academic_calendars", side_effect=self.calendar_loader), \
-                patch.object(pipeline, "warm_up"):
+        with patch.object(
+            pipeline, "official_gndec_sources", return_value=(discovered, [])
+        ), patch.object(
+            pipeline, "warm_up"
+        ), patch.object(
+            pipeline,
+            "bump_kb_version",
+        ), patch.object(
+            pipeline.RecursiveCharacterTextSplitter,
+            "from_tiktoken_encoder",
+            return_value=FakeSplitter(),
+        ):
             _, summary = pipeline.run(
                 mode="full",
                 max_pages=1,
@@ -156,11 +178,103 @@ class RunPipelineOfflineTests(unittest.TestCase):
                 store=store,
                 session=api,
                 processor=capture,
+                embedder_factory=FakeEmbedder,
             )
 
         self.assertEqual(summary["fetched"], 2)
         self.assertEqual(len(processed_titles), 2)
-        self.assertTrue(all("Academic Calendar" in title for title in processed_titles))
+        self.assertTrue(any("Academic Calendar" in title for title in processed_titles))
+        self.assertTrue(any("holidays" in title for title in processed_titles))
+
+    def test_existing_official_urls_keep_their_indexed_notice_ids(self):
+        records = [{
+            "_id": "gndec-calendar-hash-id",
+            "url": "https://www.gndec.ac.in/sites/default/files/calendar.pdf",
+            "source": {
+                "official_notice_url": "https://www.gndec.ac.in/sites/default/files/calendar.pdf"
+            },
+        }]
+        pipeline._reuse_known_source_ids(
+            records,
+            [{
+                "notice_id": "gndec-academic-calendar-jan-june-2026",
+                "source_url": "https://www.gndec.ac.in/sites/default/files/calendar.pdf",
+            }],
+        )
+
+        self.assertEqual(records[0]["_id"], "gndec-academic-calendar-jan-june-2026")
+
+    def test_source_refresh_failure_skips_full_withdrawal(self):
+        api = FakeAPI({1: []})
+        store = FakeStore([{"notice_id": "calendar-2026", "content_hash": "old"}])
+        with patch.object(pipeline, "official_gndec_sources", side_effect=RuntimeError("offline")), \
+                patch.object(pipeline, "warm_up"):
+            _, summary = pipeline.run(
+                mode="full",
+                max_pages=2,
+                api_url="https://api.example.test",
+                store=store,
+                session=api,
+                processor=processed,
+            )
+
+        self.assertEqual(summary["source_refresh_failures"][0]["error_type"], "RuntimeError")
+        self.assertTrue(any("official source refresh failed" in item for item in summary["warnings"]))
+        self.assertFalse(any(write[0] == "withdraw" for write in store.writes))
+
+    def test_pdf_failure_keeps_prior_calendar_record_and_skips_its_withdrawal(self):
+        api_items = [self.notice(f"api-{index}", f"hash-{index}") for index in range(9)]
+        api = FakeAPI({1: api_items, 2: []})
+        existing_calendar = {"notice_id": "calendar-2026", "content_hash": "old-calendar"}
+        store = FakeStore([existing_calendar])
+        calendar = {
+            "_id": "calendar-2026",
+            "title": "Academic Calendar Jan-June 2026",
+            "url": "https://gndec.ac.in/calendar-2026.pdf",
+        }
+
+        def process(items):
+            results = processed(items)
+            for result in results:
+                if result.get("_id") == "calendar-2026":
+                    result.update(
+                        ingestion_status="failed",
+                        extraction_status="pdf_error",
+                        text="",
+                        content_hash="",
+                    )
+            return results
+
+        with patch.object(
+            pipeline, "official_gndec_sources", return_value=([calendar], [])
+        ), patch.object(
+            pipeline, "warm_up"
+        ), patch.object(
+            pipeline,
+            "bump_kb_version",
+        ), patch.object(
+            pipeline.RecursiveCharacterTextSplitter,
+            "from_tiktoken_encoder",
+            return_value=FakeSplitter(),
+        ):
+            _, summary = pipeline.run(
+                mode="full",
+                max_pages=3,
+                api_url="https://api.example.test",
+                store=store,
+                session=api,
+                processor=process,
+                embedder_factory=FakeEmbedder,
+            )
+
+        self.assertEqual(summary["failed_notices"]["calendar-2026"], "pdf_extraction_error")
+        self.assertFalse(
+            any(
+                write[0] == "notice" and write[1][0]["notice_id"] == "calendar-2026"
+                for write in store.writes
+            )
+        )
+        self.assertFalse(any(write[0] == "withdraw" for write in store.writes))
 
     def test_chunk_rows_match_supabase_schema(self):
         notice = self.notice()

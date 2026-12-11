@@ -81,6 +81,12 @@ CALENDAR_EVENT_DATE_PATTERN = re.compile(
     r"(?P<month>[A-Za-z]+),?\s*(?P<year>20\d{2})\b",
     re.IGNORECASE,
 )
+OFFICIAL_PUBLICATION_DATE_PATTERN = re.compile(
+    r"\b(?:published|publication|revised|revision|issued|dated)\b[^.\n]{0,40}?"
+    r"(?P<date>\d{1,2}(?:st|nd|rd|th)?\s+[A-Za-z]+\s+20\d{2}|"
+    r"[A-Za-z]+\s+\d{1,2},?\s+20\d{2}|\d{1,2}[./-]\d{1,2}[./-]20\d{2})",
+    re.IGNORECASE,
+)
 
 
 def clean_text(text: str, page_texts: list[str] | None = None) -> str:
@@ -121,6 +127,10 @@ class OfficialPageNotAllowed(OfficialPageUnavailable):
 def _text_and_pdf_link(notice: dict) -> tuple[str, str | None]:
     html = notice.get("htmlContent") or ""
     soup = BeautifulSoup(html, "html.parser")
+    source = notice.get("source") or {}
+    if source.get("origin") == "gndec_official_page" and html.strip():
+        return clean_text(soup.get_text("\n", strip=True)), None
+
     pdf_link = None
     for anchor in soup.find_all("a", href=True):
         href = anchor["href"].strip()
@@ -200,9 +210,16 @@ def _is_link_instructions(text: str) -> bool:
     )
 
 
-def _extract_pdf(pdf_url: str) -> tuple[str, str]:
+def _extract_pdf(
+    pdf_url: str,
+    *,
+    extra_allowed_hosts: tuple[str, ...] = (),
+    restrict_to_hosts: tuple[str, ...] = (),
+) -> tuple[str, str]:
     response = safe_get(pdf_url, allowed_content_types=PDF_TYPES, max_bytes=MAX_PDF_BYTES,
-                        deadline_seconds=FETCH_DEADLINE_SECONDS)
+                        deadline_seconds=FETCH_DEADLINE_SECONDS,
+                        extra_allowed_hosts=extra_allowed_hosts,
+                        restrict_to_hosts=restrict_to_hosts)
     if b"%PDF" not in response.content[:1024]:
         raise FetchError("file is not a PDF")
     with pdfplumber.open(BytesIO(response.content)) as pdf:
@@ -213,6 +230,7 @@ def _extract_pdf(pdf_url: str) -> tuple[str, str]:
 
 def extract_metadata(notice: dict, text: str) -> dict:
     """Keep supplied values and infer only missing notice metadata."""
+    source_metadata = notice.get("source") or {}
     metadata = {
         "date": notice.get("date"),
         "category": notice.get("category") or _infer_category(notice.get("title", ""), text),
@@ -221,8 +239,21 @@ def extract_metadata(notice: dict, text: str) -> dict:
         "deadline": notice.get("deadline"),
         "deadline_source_sentence": notice.get("deadline_source_sentence"),
         "required_action": notice.get("required_action"),
+        "source_page_url": source_metadata.get("source_page_url"),
+        "pdf_url": notice.get("pdf_url") or source_metadata.get("pdf_url"),
+        "fetched_at": notice.get("fetched_at") or source_metadata.get("fetched_at"),
+        "indexed_at": source_metadata.get("indexed_at"),
+        "publication_date": notice.get("published_at") or notice.get("publication_date"),
     }
     source = "\n".join(value for value in (notice.get("title", ""), text) if value)
+    if (
+        source_metadata.get("origin") == "gndec_official_page"
+        and not metadata["publication_date"]
+    ):
+        publication_match = OFFICIAL_PUBLICATION_DATE_PATTERN.search(source)
+        if publication_match:
+            metadata["publication_date"] = publication_match.group("date")
+            metadata["date"] = metadata["date"] or metadata["publication_date"]
     calendar_metadata = _academic_calendar_metadata(notice.get("title", ""), text)
     metadata.update(calendar_metadata)
     if calendar_metadata.get("academic_session"):
@@ -395,7 +426,7 @@ def validate_notice(notice: dict) -> dict:
     else:
         flags.append("missing_official_notice_url")
 
-    if source.get("api_url") or source.get("origin") == "official_calendar_seed":
+    if source.get("api_url") or source.get("origin") == "gndec_official_page":
         score += 0.04
     else:
         flags.append("missing_api_url")
@@ -633,7 +664,14 @@ def extract_notice_text(notice: dict) -> dict:
         return validate_notice(result)
 
     result["pdf_url"] = pdf_url
-    result["text"], result["extraction_status"] = _extract_pdf(pdf_url)
+    if (notice.get("source") or {}).get("origin") == "gndec_official_page":
+        result["text"], result["extraction_status"] = _extract_pdf(
+            pdf_url,
+            extra_allowed_hosts=("gndec.ac.in",),
+            restrict_to_hosts=("gndec.ac.in",),
+        )
+    else:
+        result["text"], result["extraction_status"] = _extract_pdf(pdf_url)
     result["content_hash"] = hashlib.sha256(result["text"].encode("utf-8")).hexdigest()
     result["metadata"] = extract_metadata(notice, result["text"])
     return validate_notice(result)

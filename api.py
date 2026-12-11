@@ -388,6 +388,14 @@ def _noticeboard_guidance(answer: str, data_as_of: dict[str, str] | None) -> str
     )
 
 
+def _has_official_calendar_fallback(sources: list[dict]) -> bool:
+    fallback_urls = {
+        "https://www.gndec.ac.in/?q=node/23",
+        "https://gndec.ac.in/?q=holidays",
+    }
+    return any(source.get("source_url") in fallback_urls for source in sources)
+
+
 def strip_markdown(text: str) -> str:
     """Remove common Markdown formatting while retaining link text and URLs."""
     text = re.sub(r"!\[([^\]]*)\]\([^)]+\)", r"\1", text)
@@ -627,7 +635,7 @@ def ask(request: Request, body: AskRequest) -> AskResponse | JSONResponse:
 
         if plain_text_answers_enabled():
             answer = strip_markdown(answer)
-        if status in {"not_found", "ai_unavailable"}:
+        if status in {"not_found", "ai_unavailable"} and not _has_official_calendar_fallback(sources):
             answer = _noticeboard_guidance(answer, freshness)
 
         if cache_allowed and status == "answered" and citations_valid and current_key and kb_version:

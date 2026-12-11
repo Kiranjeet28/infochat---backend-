@@ -119,6 +119,25 @@ class SafeGetTests(unittest.TestCase):
                 self.assertRaises(BlockedUrlError):
             safe_get("https://gndec.ac.in/a.pdf", allowed_content_types=PDF, max_bytes=10)
 
+    def test_explicit_restricted_hosts_block_configured_external_redirects(self):
+        with patch.dict(
+            os.environ, {"SAFE_FETCH_ALLOWED_HOSTS": "gndec.ac.in,evil.example"}
+        ), patch.object(
+            safe_fetch, "_getaddrinfo", return_value=PUBLIC
+        ) as dns, patch.object(
+            safe_fetch.requests,
+            "get",
+            side_effect=[redirect("https://evil.example/redirected.pdf")],
+        ) as get, self.assertRaises(BlockedUrlError):
+            safe_get(
+                "https://gndec.ac.in/a.pdf",
+                allowed_content_types=PDF,
+                max_bytes=10,
+                restrict_to_hosts=("gndec.ac.in",),
+            )
+        self.assertEqual(get.call_count, 1)
+        self.assertEqual(dns.call_count, 1)
+
     def test_relative_redirect_followed_and_hops_capped_at_five(self):
         resp, get, _ = fetch([redirect("/b.pdf"), Resp()])
         self.assertEqual(get.call_count, 2)

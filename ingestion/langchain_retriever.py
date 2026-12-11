@@ -28,6 +28,20 @@ _ACADEMIC_SESSION = re.compile(
     r"(?P<end>jun(?:e)?|dec(?:ember)?)\s*,?\s*(?P<year>20\d{2})\b",
     re.IGNORECASE,
 )
+_OFFICIAL_CALENDAR_OR_HOLIDAY = re.compile(
+    r"\b(?:academic|calendar|semester|session|term|class(?:es)?|"
+    r"holiday|holidays|vacation|vacations)\b",
+    re.IGNORECASE,
+)
+_ACADEMIC_OR_HOLIDAY_INTENT = re.compile(
+    r"\b(?:academic|calendar|semester|term|holiday|holidays|vacation|vacations)\b",
+    re.IGNORECASE,
+)
+_UNRESOLVED_NAMED_SESSION = re.compile(
+    r"\bsession\b[^.?!]{0,40}\b20\d{2}\b|"
+    r"\b20\d{2}\s*[-–/]\s*(?:20)?\d{2}\b[^.?!]{0,40}\bsession\b",
+    re.IGNORECASE,
+)
 
 
 def _historical_search_query(query: str) -> str | None:
@@ -41,7 +55,7 @@ def _historical_search_query(query: str) -> str | None:
 
 def _calendar_search_query(query: str) -> tuple[str, str] | None:
     """Build a session-scoped query for a named academic-calendar period."""
-    if not re.search(r"\b(?:academic|calendar|semester)\b", query, re.IGNORECASE):
+    if not _OFFICIAL_CALENDAR_OR_HOLIDAY.search(query):
         return None
     match = _ACADEMIC_SESSION.search(query)
     if not match:
@@ -54,6 +68,21 @@ def _calendar_search_query(query: str) -> tuple[str, str] | None:
         "start of semester",
         normalized_session,
     )
+
+
+def _is_official_schedule_question(query: str) -> bool:
+    if _ACADEMIC_OR_HOLIDAY_INTENT.search(query):
+        return True
+    return bool(
+        _ACADEMIC_SESSION.search(query)
+        and re.search(r"\bsession\b", query, re.IGNORECASE)
+    )
+
+
+def _holiday_search_query(query: str) -> str | None:
+    if not re.search(r"\b(?:holiday|holidays|vacation|vacations)\b", query, re.IGNORECASE):
+        return None
+    return f"official GNDEC holidays holiday notices published vacation dates {query}"
 
 
 def _merge_results(result_sets: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
@@ -91,15 +120,24 @@ class NoticeRetriever(BaseRetriever):
         run_manager: CallbackManagerForRetrieverRun,
     ) -> list[Document]:
         queries = [query]
-        history_query = _historical_search_query(query)
+        history_query = (
+            None
+            if _is_official_schedule_question(query)
+            else _historical_search_query(query)
+        )
         if history_query:
             queries.append(history_query)
         calendar_query = _calendar_search_query(query)
+        if calendar_query is None and _UNRESOLVED_NAMED_SESSION.search(query):
+            return []
         calendar_session = None
         if calendar_query:
             search_query, calendar_session = calendar_query
             if search_query not in queries:
                 queries.append(search_query)
+        holiday_query = _holiday_search_query(query)
+        if holiday_query and holiday_query not in queries:
+            queries.append(holiday_query)
 
         result_sets = []
         for search_query in queries:
@@ -109,6 +147,12 @@ class NoticeRetriever(BaseRetriever):
                 semester=calendar_session or self.semester,
             )
             if not isinstance(results, str):  # retrieve returns this for "not found".
+                if calendar_session:
+                    results = [
+                        row for row in results
+                        if str(row.get("semester") or "").casefold()
+                        == calendar_session.casefold()
+                    ]
                 result_sets.append(results)
         results = result_sets[0] if len(queries) == 1 and result_sets else _merge_results(result_sets)
 
