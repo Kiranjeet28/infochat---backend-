@@ -145,7 +145,11 @@ class CitationTests(unittest.TestCase):
 
     def test_bracketed_notice_date_is_ignored_next_to_valid_citation(self):
         text = "Fact [Notice date: July 28, 2026] [1]"
-        result = self.validate(text)
+        document = Document(
+            page_content="Notice text",
+            metadata={"title": "Notice A", "published_at": "2026-07-28"},
+        )
+        result = _validate_answer({"documents": [document, document], "answer": text})
         self.assertEqual(result["status"], "answered")
         self.assertTrue(result["citations_valid"])
         self.assertEqual(citation_tokens(text), ["[1]"])

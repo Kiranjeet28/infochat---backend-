@@ -165,7 +165,7 @@ def renumber_citations(text: str, mapping: dict[int, int]) -> str:
 
 
 _MONTH_NUMBER = {
-    name.casefold(): number
+    name[:3].casefold(): number
     for number, name in enumerate(
         ("January", "February", "March", "April", "May", "June", "July",
          "August", "September", "October", "November", "December"),
