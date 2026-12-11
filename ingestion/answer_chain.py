@@ -172,15 +172,19 @@ _MONTH_NUMBER = {
         start=1,
     )
 }
+_MONTH_PATTERN = (
+    r"Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|"
+    r"Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?"
+)
 _DATE_PATTERNS = (
     re.compile(
         r"\b(?P<day>\d{1,2})(?:st|nd|rd|th)?\s+"
-        r"(?P<month>January|February|March|April|May|June|July|August|September|October|November|December)"
+        rf"(?P<month>{_MONTH_PATTERN})"
         r",?\s*(?P<year>20\d{2})\b",
         re.IGNORECASE,
     ),
     re.compile(
-        r"\b(?P<month>January|February|March|April|May|June|July|August|September|October|November|December)"
+        rf"\b(?P<month>{_MONTH_PATTERN})"
         r"\s+(?P<day>\d{1,2})(?:st|nd|rd|th)?,?\s*(?P<year>20\d{2})\b",
         re.IGNORECASE,
     ),
@@ -200,7 +204,7 @@ def _date_values(text: str) -> set[date]:
     values: set[date] = set()
     for pattern in _DATE_PATTERNS:
         for match in pattern.finditer(text):
-            month = _MONTH_NUMBER[match.group("month").casefold()]
+            month = _MONTH_NUMBER[match.group("month").casefold()[:3]]
             try:
                 values.add(date(int(match.group("year")), month, int(match.group("day"))))
             except ValueError:

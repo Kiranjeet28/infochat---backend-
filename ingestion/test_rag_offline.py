@@ -174,9 +174,33 @@ class CitationTests(unittest.TestCase):
         self.assertIsNone(result["citations_valid"])
 
     def test_citation_after_narrow_space_date_survives_normalization(self):
-        result = self.validate("Date 2\u202fSeptember\u202f2026 [1]")
+        document = Document(
+            page_content="Event date: 2 September 2026",
+            metadata={"title": "Notice"},
+        )
+        result = _validate_answer({
+            "documents": [document, self.document],
+            "answer": "Date 2\u202fSeptember\u202f2026 [1]",
+        })
         self.assertEqual(result["answer"], "Date 2 September 2026 [1]")
         self.assertTrue(result["citations_valid"])
+
+    def test_answer_dates_must_be_supported_by_the_cited_evidence(self):
+        document = Document(
+            page_content="Academic session Jan-June 2026. Start of Semester: 12th January,2026.",
+            metadata={"title": "GNDEC academic calendar"},
+        )
+        unsupported = _validate_answer({
+            "documents": [document],
+            "answer": "The semester starts on 12 January 2025 [1].",
+        })
+        corrected = _validate_answer({
+            "documents": [document],
+            "answer": "The calendar says 12 January 2026, not 12 January 2025 [1].",
+        })
+        self.assertEqual(unsupported["status"], "invalid_citation")
+        self.assertEqual(corrected["status"], "answered")
+        self.assertTrue(corrected["citations_valid"])
 
     def test_out_of_range_citation_inside_not_found_is_invalid(self):
         result = self.validate("NOT_FOUND [9]")

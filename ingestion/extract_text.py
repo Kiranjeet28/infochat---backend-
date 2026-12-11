@@ -319,12 +319,16 @@ def _academic_calendar_metadata(title: str, text: str) -> dict:
                 except ValueError:
                     month = 0
             if month:
-                event_date = datetime(
-                    int(date_match.group("year")), month, day
-                ).date().isoformat()
-                metadata["calendar_events"].append(
-                    {"event": "Start of Semester", "event_date": event_date}
-                )
+                try:
+                    event_date = datetime(
+                        int(date_match.group("year")), month, day
+                    ).date().isoformat()
+                except ValueError:
+                    event_date = None
+                if event_date:
+                    metadata["calendar_events"].append(
+                        {"event": "Start of Semester", "event_date": event_date}
+                    )
     return metadata
 
 
