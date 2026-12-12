@@ -44,10 +44,15 @@ from ingestion.cache_store import (
     privacy_guard, question_hash, read_kb_version, verify_cached_sources,
     validated_cache_hit,
 )
-from ingestion.langchain_retriever import NoticeRetriever, is_infocascade_notification_query
+from ingestion.langchain_retriever import (
+    NoticeRetriever,
+    is_infocascade_notification_query,
+    reset_retrieval_request_id,
+    set_retrieval_request_id,
+)
 from ingestion.prompt import PROMPT_VERSION
 from ingestion.provider_config import ProviderRuntimeConfig, require_enabled_provider_config
-from ingestion.retrieve import initialize_embedding_model
+from ingestion.retrieve import RetrievalServiceUnavailable, initialize_embedding_model
 from ingestion.redirects import latest_notices_topic, marker_response, redirect_response
 
 
@@ -632,6 +637,7 @@ def ask(request: Request, body: AskRequest) -> AskResponse | JSONResponse:
                     provider_config=_provider_config,
                 )
         invocation = {"question": question}
+        retrieval_request_token = set_retrieval_request_id(request_id)
         try:
             if hasattr(chain, "invoke"):
                 result = chain.invoke(invocation)
@@ -642,6 +648,8 @@ def ask(request: Request, body: AskRequest) -> AskResponse | JSONResponse:
             if model_slot:
                 _model_cap.adjust(-1)  # nothing reached a provider
             raise
+        finally:
+            reset_retrieval_request_id(retrieval_request_token)
 
         raw_status = result.get("status", "answered")
         if model_slot:  # only real provider calls count towards the daily cap
@@ -674,6 +682,12 @@ def ask(request: Request, body: AskRequest) -> AskResponse | JSONResponse:
         answer = result.get("answer", "not found")
         provider, model, attempts = result.get("provider"), result.get("model"), result.get("attempts", 0)
         retrieved_sources = result.get("sources", [])
+        logger.info(
+            "status=notification_result request_id=%s question_length=%d result_count=%d notice_ids=%s validation=%s chain_duration_ms=%d",
+            request_id, len(question), len(retrieved_sources),
+            [str(source.get("notice_id")) for source in retrieved_sources if source.get("notice_id")],
+            result.get("citations_valid"), round((time.monotonic() - started) * 1000),
+        )
         citations, syntax_valid = extract_citations(answer)
         citations_valid = (
             status == "answered"
@@ -756,6 +770,21 @@ def ask(request: Request, body: AskRequest) -> AskResponse | JSONResponse:
             cached=False,
             links=fallback_links,
             data_as_of=freshness,
+        )
+    except RetrievalServiceUnavailable as error:
+        logger.warning(
+            "status=service_unavailable request_id=%s error_category=notification_database error_type=%s question_length=%d",
+            request_id, type(error).__name__, len(question),
+        )
+        return JSONResponse(
+            status_code=503,
+            headers={"Retry-After": "2"},
+            content={
+                "status": "service_unavailable",
+                "message": "The notification service is temporarily unavailable. Please retry shortly.",
+                "retryable": True,
+                "request_id": request_id,
+            },
         )
     except Exception as error:
         _log_safe_traceback(request, error)

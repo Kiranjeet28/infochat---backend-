@@ -8,6 +8,7 @@ for _name in ("RATE_LIMIT_PER_MINUTE", "RATE_LIMIT_PER_DAY", "GLOBAL_DAILY_MODEL
     _os.environ.setdefault(_name, "0")  # off for these tests; limits are tested in test_limits.py
 
 import os
+import json
 import unittest
 from unittest.mock import patch
 
@@ -18,6 +19,7 @@ from ingestion.compat_uuid_utils import ensure_uuid_utils
 ensure_uuid_utils()  # Windows Application Control workaround; before langchain imports
 
 import api
+from ingestion.retrieve import RetrievalServiceUnavailable
 
 
 def _request() -> Request:
@@ -44,6 +46,11 @@ class FakeChain:
     async def ainvoke(self, _values):
         self.calls += 1
         return self.result
+
+
+class UnavailableChain:
+    def invoke(self, _values):
+        raise RetrievalServiceUnavailable("temporary")
 
 
 class ApiResponseTests(unittest.TestCase):
@@ -80,6 +87,19 @@ class ApiResponseTests(unittest.TestCase):
         self.assertEqual(response.sources[0].publisher, "administrator")
         self.assertEqual(response.sources[0].excerpt, "Visible InfoCascade excerpt.")
         self.assertEqual(response.sources[0].source_url, "https://example.test/notification")
+
+    def test_persistent_notification_database_failure_returns_retryable_service_error(self):
+        with (
+            patch.object(api, "_data_as_of", return_value=None),
+            patch.object(api, "_answer_chain", UnavailableChain()),
+            patch.object(api._ask_limiter, "hit", return_value=None),
+            patch.object(api._model_cap, "reserve", return_value=True),
+            patch.object(api._model_cap, "adjust"),
+        ):
+            response = api.ask(_request(), api.AskRequest(question="What is this notification about?"))
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.headers["Retry-After"], "2")
+        self.assertEqual(json.loads(response.body)["status"], "service_unavailable")
 
     def test_citations_are_renumbered_to_match_trimmed_sources(self):
         response = self.call_api({

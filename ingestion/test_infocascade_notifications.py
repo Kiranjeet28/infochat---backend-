@@ -12,17 +12,21 @@ from ingestion.compat_uuid_utils import ensure_uuid_utils
 ensure_uuid_utils()
 
 from langchain_core.documents import Document
+from langchain_core.runnables import RunnableLambda
 from starlette.requests import Request
 
 import api
-from ingestion.answer_chain import _deterministic_notification_answer
+from ingestion.answer_chain import _deterministic_notification_answer, _validate_generation, build_answer_chain
 from ingestion.extract_text import extract_notice_text
 from ingestion.langchain_retriever import (
     NoticeRetriever,
+    _row_matches_notification_category,
     _requested_publication_date,
     _restrict_to_requested_publication_date,
 )
 from ingestion.load_supabase import _notice_row
+from ingestion import retrieve as retrieval_module
+from ingestion.retrieve import RetrievalServiceUnavailable
 
 
 DATA = Path(__file__).parent / "data"
@@ -162,6 +166,161 @@ class InfoCascadeNotificationTests(unittest.TestCase):
         })
         self.assertIn("not available in the retrieved InfoCascade notification data", result["answer"])
         self.assertIn("[1]", result["answer"])
+
+    def test_invalid_generation_with_retrieved_record_returns_grounded_record_summary(self):
+        document = Document(page_content=self.oe_row["text"], metadata={
+            "notice_id": self.oe_row["notice_id"], "title": self.oe_row["title"],
+            "published_at": self.oe_row["published_at"], "source_url": self.oe_row["source_url"],
+        })
+        result = _validate_generation({
+            "documents": [document],
+            "question": "Does the OE-II notification mention a syllabus?",
+            "generation": {"text": "Unrelated claim [9]", "status": "generated"},
+            "current_date": "2026-12-12",
+        })
+        self.assertEqual(result["status"], "answered")
+        self.assertTrue(result["citations_valid"])
+        self.assertIn(self.oe["title"], result["answer"])
+        self.assertIn(self.oe["url"], result["answer"])
+        self.assertEqual(result["sources"][0]["notice_id"], self.oe_row["notice_id"])
+
+    def test_broad_open_elective_question_lists_retrieved_record_without_model_refusal(self):
+        document = Document(page_content=self.oe_row["text"], metadata={
+            "notice_id": self.oe_row["notice_id"], "title": self.oe_row["title"],
+            "published_at": self.oe_row["published_at"], "source_url": self.oe_row["source_url"],
+        })
+        chain = build_answer_chain(
+            retriever=RunnableLambda(lambda _question: [document]),
+            answer_generator=lambda _prompt: self.fail("broad record listing should be deterministic"),
+        )
+        result = chain.invoke({
+            "question": "Show me the Open Elective-II notices available in the notifications",
+        })
+        self.assertEqual(result["status"], "answered")
+        self.assertTrue(result["citations_valid"])
+        self.assertIn(self.oe["title"], result["answer"])
+        self.assertEqual(result["sources"][0]["source_url"], self.oe["url"])
+
+    def test_notification_aliases_match_the_same_captured_open_elective_records(self):
+        rows = []
+        for row in _captured_rows():
+            row = dict(row)
+            row["chunk_id"] = row["notice_id"]
+            row["chunk_text"] = row.get("text") or ""
+            row["rrf_score"] = 0.01
+            rows.append(row)
+        expected = {
+            str(row["notice_id"])
+            for row in rows
+            if _row_matches_notification_category(row, "open_elective")
+        }
+        self.assertTrue(expected)
+        for query in (
+            "Show me the Open Elective-II notices available in the notifications",
+            "Show me the OE-II notices available in the notification database",
+            "Show me elective-II notices available in InfoCascade",
+        ):
+            with self.subTest(query=query), patch(
+                "ingestion.langchain_retriever.retrieve", return_value=rows,
+            ):
+                documents = NoticeRetriever().invoke(query)
+            self.assertEqual({doc.metadata["notice_id"] for doc in documents}, expected)
+
+    def test_all_results_and_struck_off_queries_return_all_captured_matches(self):
+        rows = []
+        for row in _captured_rows():
+            rows.append({
+                "chunk_id": row["notice_id"], "notice_id": row["notice_id"],
+                "title": row["title"], "published_at": row["published_at"],
+                "source_url": row["source_url"], "chunk_text": row.get("text") or "",
+                "rrf_score": 0.01,
+            })
+        for query, category in (
+            ("Show me all exam result notices in the database", "results"),
+            ("Show me all struck-off notices in InfoCascade", "struck_off"),
+        ):
+            expected = {
+                row["notice_id"] for row in rows
+                if _row_matches_notification_category(row, category)
+            }
+            with self.subTest(query=query), patch(
+                "ingestion.langchain_retriever.retrieve", return_value=rows,
+            ):
+                documents = NoticeRetriever().invoke(query)
+            self.assertEqual({doc.metadata["notice_id"] for doc in documents}, expected)
+
+    def test_november_exam_filter_does_not_borrow_other_captured_sessions(self):
+        rows = []
+        for row in _captured_rows():
+            rows.append({
+                "chunk_id": row["notice_id"], "notice_id": row["notice_id"],
+                "title": row["title"], "published_at": row["published_at"],
+                "source_url": row["source_url"], "chunk_text": row.get("text") or "",
+                "rrf_score": 0.01,
+            })
+        with patch("ingestion.langchain_retriever.retrieve", return_value=rows):
+            documents = NoticeRetriever().invoke("Show me all exam notices for November 2026")
+        self.assertEqual(documents, [])
+
+
+class RetrievalRetryTests(unittest.TestCase):
+    class Vector(list):
+        def tolist(self):
+            return list(self)
+
+    class Embedding:
+        def embed(self, _questions):
+            return iter([RetrievalRetryTests.Vector([0.1])])
+
+    class Response:
+        def __init__(self, status_code, rows=None):
+            self.status_code = status_code
+            self._rows = rows or []
+            self.text = ""
+
+        def json(self):
+            return self._rows
+
+        def raise_for_status(self):
+            return None
+
+    class Session:
+        def __init__(self, responses):
+            self.responses = iter(responses)
+            self.calls = 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def post(self, *_args, **_kwargs):
+            self.calls += 1
+            return next(self.responses)
+
+    def test_transient_database_error_retries_then_returns_normal_no_match(self):
+        session = self.Session([self.Response(503), self.Response(200), self.Response(200)])
+        with (
+            patch.dict("os.environ", {"SUPABASE_URL": "https://db.test", "SUPABASE_SERVICE_ROLE_KEY": "test"}),
+            patch.object(retrieval_module, "_embedding_model", self.Embedding()),
+            patch.object(retrieval_module.requests, "Session", return_value=session),
+            patch.object(retrieval_module.time, "sleep"),
+        ):
+            self.assertEqual(retrieval_module.retrieve("unsupported query"), "not found")
+        self.assertEqual(session.calls, 3)
+
+    def test_persistent_transient_database_error_is_service_unavailable(self):
+        session = self.Session([self.Response(503), self.Response(503), self.Response(503)])
+        with (
+            patch.dict("os.environ", {"SUPABASE_URL": "https://db.test", "SUPABASE_SERVICE_ROLE_KEY": "test"}),
+            patch.object(retrieval_module, "_embedding_model", self.Embedding()),
+            patch.object(retrieval_module.requests, "Session", return_value=session),
+            patch.object(retrieval_module.time, "sleep"),
+        ):
+            with self.assertRaises(RetrievalServiceUnavailable):
+                retrieval_module.retrieve("notification query")
+        self.assertEqual(session.calls, 3)
 
 
 if __name__ == "__main__":

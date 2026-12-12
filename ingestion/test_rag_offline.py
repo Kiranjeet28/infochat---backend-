@@ -321,25 +321,36 @@ class RetrievalAndRoutingTests(unittest.TestCase):
             documents = NoticeRetriever().invoke("When does the Jan-December 2026 academic session start?")
         self.assertEqual(documents, [])
 
-    def test_november_exam_schedule_does_not_trigger_calendar_session_search(self):
-        question = "What is the GNDEC November 2026 examination form schedule?"
+    def test_captured_exam_schedule_does_not_trigger_calendar_session_search(self):
+        question = "What is the May-2026 makeup examination schedule?"
         calls = []
+        captured = json.loads(
+            (Path(__file__).parent / "data" / "notices_extracted.json").read_text(encoding="utf-8")
+        )
+        notice = next(
+            item for item in captured
+            if item.get("title") == "Schedule for End Semester Makeup Examination May-2026."
+        )
+        indexed = _notice_row(notice)
+        candidate = {
+            "chunk_id": str(notice["_id"]), "notice_id": str(notice["_id"]),
+            "chunk_text": indexed["text"], "title": indexed["title"],
+            "published_at": indexed["published_at"], "source_url": indexed["source_url"],
+            "rrf_score": 0.01,
+        }
 
         def fake_retrieve(search_query, **kwargs):
             calls.append((search_query, kwargs.get("semester")))
-            return [{
-                "chunk_id": "november-exam",
-                "chunk_text": "The November 2026 examination form schedule.",
-                "notice_id": "exam-2026-11",
-                "title": "November 2026 examination form schedule",
-            }]
+            return [candidate]
 
         with patch("ingestion.langchain_retriever.retrieve", side_effect=fake_retrieve):
             documents = NoticeRetriever().invoke(question)
 
         self.assertIsNone(_calendar_search_query(question))
         self.assertEqual(len(documents), 1)
-        self.assertEqual(calls, [(question, None)])
+        self.assertEqual(documents[0].metadata["title"], notice["title"])
+        self.assertTrue(all(semester is None for _, semester in calls))
+        self.assertFalse(any(search_query.startswith("official GNDEC academic calendar") for search_query, _ in calls))
 
     def test_official_calendar_metadata_is_extracted_and_indexed(self):
         metadata = extract_metadata(

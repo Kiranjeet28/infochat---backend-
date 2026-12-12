@@ -7,6 +7,7 @@ import os
 import re
 from pathlib import Path
 from threading import Lock
+import time
 from typing import Any
 
 import requests
@@ -21,8 +22,16 @@ from ingestion.retrieval_config import (
 
 load_dotenv(Path(__file__).resolve().parent.parent / ".env")
 
-REQUEST_TIMEOUT_SECONDS = 30
+REQUEST_TIMEOUT_SECONDS = 10
+RETRIEVAL_ATTEMPTS = 3
+RETRY_BACKOFF_SECONDS = (0.1, 0.25)
+RETRYABLE_HTTP_STATUSES = {408, 425, 429, 500, 502, 503, 504}
+RETRIEVAL_TOTAL_TIMEOUT_SECONDS = 20
 logger = logging.getLogger(__name__)
+
+
+class RetrievalServiceUnavailable(RuntimeError):
+    """The notice database could not be reached after bounded retries."""
 
 _embedding_model: Any | None = None
 _embedding_lock = Lock()
@@ -40,7 +49,8 @@ _INSTITUTION_PATTERNS = (
 _KEYWORD_FILLER = re.compile(
     r"\b(?:a|an|the|is|are|was|were|has|have|had|do|does|did|will|would|"
     r"when|what|where|which|who|for|to|of|in|on|at|please|tell|show|find|"
-    r"give|me|about|start|starts|started)\b",
+    r"give|me|about|start|starts|started|any|all|every|available|list|show|notice|notices|"
+    r"notification|notifications|the|this|these|those)\b",
     re.IGNORECASE,
 )
 
@@ -48,6 +58,12 @@ _KEYWORD_FILLER = re.compile(
 def _normalize_keyword_query(question: str) -> str:
     """Normalize institution aliases and exam phrasing for full-text search only."""
     query = question
+    query = re.sub(r"\bdatesheet\b", "date sheet", query, flags=re.IGNORECASE)
+    query = re.sub(r"\bexam\s+(?:time\s*table|schedule)\b", "date sheet", query, flags=re.IGNORECASE)
+    query = re.sub(r"\bopen\s+elective\s*[- ]?II\b", "open elective II", query, flags=re.IGNORECASE)
+    query = re.sub(r"\bOE\s*[- ]?II\b|\bOE\b", "open elective II", query, flags=re.IGNORECASE)
+    query = re.sub(r"(?<!open )\belective\s*[- ]?II\b", "open elective II", query, flags=re.IGNORECASE)
+    query = re.sub(r"\bstruck\s*[- ]\s*off\b", "struck off", query, flags=re.IGNORECASE)
     for pattern in _INSTITUTION_PATTERNS:
         query = pattern.sub(" ", query)
     query = re.sub(r"\bESE\b", "end semester examination", query, flags=re.IGNORECASE)
@@ -84,6 +100,8 @@ def retrieve(
     semester: str | None = None,
     *,
     diagnostics: bool = False,
+    match_count: int = TOP_K,
+    deadline: float | None = None,
 ) -> list[dict[str, Any]] | str | dict[str, Any]:
     """Return the five best chunks using reciprocal rank fusion.
 
@@ -92,6 +110,13 @@ def retrieve(
     """
     if not question.strip():
         raise ValueError("question must not be empty")
+    if not isinstance(match_count, int) or not 1 <= match_count <= 50:
+        raise ValueError("match_count must be between 1 and 50")
+    retrieval_started = time.monotonic()
+    retrieval_deadline = min(
+        deadline if deadline is not None else retrieval_started + RETRIEVAL_TOTAL_TIMEOUT_SECONDS,
+        retrieval_started + RETRIEVAL_TOTAL_TIMEOUT_SECONDS,
+    )
 
     project_url = os.environ.get("SUPABASE_URL", "").rstrip("/")
     service_role_key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "")
@@ -108,36 +133,32 @@ def retrieve(
         "Content-Type": "application/json",
     }
     with requests.Session() as session:
-        similarity_response = session.post(
+        similarity_response = _post_rpc_with_retry(
+            session,
             f"{project_url}/rest/v1/rpc/search_chunks_similarity",
             headers=headers,
-            json={
+            payload={
                 "query_embedding": query_vector,
-                "match_count": TOP_K,
+                "match_count": match_count,
                 "filter_department": department,
                 "filter_semester": semester,
             },
-            timeout=REQUEST_TIMEOUT_SECONDS,
+            deadline=retrieval_deadline,
         )
-        if similarity_response.status_code >= 400:
-            _raise_rpc_error("search_chunks_similarity", similarity_response,
-                             {"query_embedding", "match_count", "filter_department", "filter_semester"})
         similarity_rows = similarity_response.json()
 
-        keyword_response = session.post(
+        keyword_response = _post_rpc_with_retry(
+            session,
             f"{project_url}/rest/v1/rpc/search_chunks_keyword",
             headers=headers,
-            json={
+            payload={
                 "search_query": keyword_query,
-                "match_count": TOP_K,
+                "match_count": match_count,
                 "filter_department": department,
                 "filter_semester": semester,
             },
-            timeout=REQUEST_TIMEOUT_SECONDS,
+            deadline=retrieval_deadline,
         )
-        if keyword_response.status_code >= 400:
-            _raise_rpc_error("search_chunks_keyword", keyword_response,
-                             {"search_query", "match_count", "filter_department", "filter_semester"})
         keyword_rows = keyword_response.json()
 
     best_distance = similarity_rows[0].get("score") if similarity_rows else None
@@ -171,7 +192,7 @@ def retrieve(
         if chunk_id in keyword_chunk_ids
         or similarity_distances.get(chunk_id, float("inf")) < SIMILARITY_DISTANCE_CUTOFF
     ]
-    results = sorted(eligible, key=lambda item: item["rrf_score"], reverse=True)[:TOP_K]
+    results = sorted(eligible, key=lambda item: item["rrf_score"], reverse=True)[:match_count]
     not_found = not results
     if diagnostics:
         return {
@@ -181,6 +202,67 @@ def retrieve(
             "not_found": not_found,
         }
     return "not found" if not_found else results
+
+
+def _post_rpc_with_retry(
+    session: requests.Session,
+    url: str,
+    *,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    deadline: float,
+) -> requests.Response:
+    function = url.rsplit("/", 1)[-1]
+    for attempt in range(RETRIEVAL_ATTEMPTS):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            logger.warning(
+                "status=notice_db_unavailable function=%s attempts=%d reason=deadline",
+                function, attempt,
+            )
+            raise RetrievalServiceUnavailable(
+                "The InfoCascade notification database is temporarily unavailable."
+            )
+        try:
+            response = session.post(
+                url, headers=headers, json=payload,
+                timeout=min(REQUEST_TIMEOUT_SECONDS, remaining),
+            )
+        except (requests.Timeout, requests.ConnectionError) as error:
+            remaining = deadline - time.monotonic()
+            if attempt + 1 == RETRIEVAL_ATTEMPTS or remaining <= RETRY_BACKOFF_SECONDS[attempt]:
+                logger.warning(
+                    "status=notice_db_unavailable function=%s attempts=%d error_type=%s",
+                    function, attempt + 1, type(error).__name__,
+                )
+                raise RetrievalServiceUnavailable(
+                    "The InfoCascade notification database is temporarily unavailable."
+                ) from None
+            time.sleep(RETRY_BACKOFF_SECONDS[attempt])
+            continue
+
+        status_code = getattr(response, "status_code", 200)
+        if status_code in RETRYABLE_HTTP_STATUSES:
+            remaining = deadline - time.monotonic()
+            if attempt + 1 == RETRIEVAL_ATTEMPTS or remaining <= RETRY_BACKOFF_SECONDS[attempt]:
+                logger.warning(
+                    "status=notice_db_unavailable function=%s attempts=%d http_status=%d",
+                    function, attempt + 1, status_code,
+                )
+                raise RetrievalServiceUnavailable(
+                    "The InfoCascade notification database is temporarily unavailable."
+                )
+            time.sleep(RETRY_BACKOFF_SECONDS[attempt])
+            continue
+        if status_code >= 400:
+            _raise_rpc_error(
+                function,
+                response,
+                set(payload),
+            )
+        return response
+
+    raise RetrievalServiceUnavailable("The InfoCascade notification database is temporarily unavailable.")
 
 
 def _raise_rpc_error(function: str, response: requests.Response, parameters: set[str]) -> None:

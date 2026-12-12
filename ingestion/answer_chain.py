@@ -28,7 +28,11 @@ from ingestion.answer_config import (
     normalize_marker,
     restricted_notice_patterns,
 )
-from ingestion.langchain_retriever import NoticeRetriever, is_infocascade_notification_query
+from ingestion.langchain_retriever import (
+    NoticeRetriever,
+    _notification_category,
+    is_infocascade_notification_query,
+)
 from ingestion.prompt import NOTICE_ANSWER_PROMPT
 from ingestion.provider_config import ProviderRuntimeConfig
 from ingestion.redirects import REDIRECT_CALCULATOR, REDIRECT_TIMETABLE
@@ -512,6 +516,13 @@ def _validate_generation(values: dict[str, Any]) -> dict[str, Any]:
                 "answer": fallback["answer"],
                 "sources": [fallback["source"]],
             }
+        if (
+            is_infocascade_notification_query(str(values.get("question") or ""))
+            and validated["status"] in {"invalid_citation", "not_found_model"}
+        ):
+            listing = _retrieved_notification_listing(values)
+            if listing is not None:
+                validated = listing
     else:
         sources = [
             {
@@ -526,6 +537,10 @@ def _validate_generation(values: dict[str, Any]) -> dict[str, Any]:
             "status": status or "error",
             "citations_valid": None,
         }
+        if is_infocascade_notification_query(str(values.get("question") or "")):
+            listing = _retrieved_notification_listing(values)
+            if listing is not None:
+                validated = listing
     return {
         **validated,
         **{
@@ -620,6 +635,70 @@ def _deterministic_notification_answer(values: dict[str, Any]) -> dict[str, Any]
         "documents": [first], "answer": answer, "question": question,
         "current_date": values.get("current_date"),
     })
+    result.update({
+        "provider": None, "model": None, "latency_seconds": 0.0,
+        "token_usage": None, "attempts": 0, "retry_wait_seconds": 0.0,
+        "error_type": None,
+    })
+    return result
+
+
+def _wants_notification_list(question: str) -> bool:
+    if not is_infocascade_notification_query(question):
+        return False
+    category = _notification_category(question)
+    if re.search(r"\b(?:all|every|available|list|show)\b", question, re.IGNORECASE):
+        return True
+    if not category:
+        return False
+    return not re.search(
+        r"\b(?:final|tentative|provisional|specific|exact|title\s+of)\b",
+        question,
+        re.IGNORECASE,
+    )
+
+
+def _is_safe_infocascade_notice_url(value: str) -> bool:
+    parsed = urlparse(value)
+    try:
+        safe_port = parsed.port in (None, 443)
+    except ValueError:
+        safe_port = False
+    return (
+        parsed.scheme == "https"
+        and parsed.hostname == "erp.gndec.ac.in"
+        and parsed.username is None
+        and parsed.password is None
+        and safe_port
+        and parsed.path.startswith("/noticeboard/")
+    )
+
+
+def _retrieved_notification_listing(values: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the matching records when a list is requested or generation fails."""
+    documents: Sequence[Document] = values["documents"]
+    if not documents:
+        return None
+    lines = ["Matching InfoCascade notifications:"]
+    for number, document in enumerate(documents, start=1):
+        title = str(document.metadata.get("title") or "Untitled notification")
+        published_at = document.metadata.get("published_at")
+        source_url = document.metadata.get("source_url")
+        line = f"- {title}"
+        if published_at:
+            line += f" — published {published_at}"
+        if isinstance(source_url, str) and _is_safe_infocascade_notice_url(source_url):
+            line += f" — {source_url}"
+        lines.append(f"{line} [{number}]")
+    answer = "\n".join(lines)
+    result = _validate_answer({
+        "documents": documents,
+        "answer": answer,
+        "question": str(values.get("question") or ""),
+        "current_date": values.get("current_date"),
+    })
+    if result["status"] != "answered" or not result.get("citations_valid"):
+        return None
     result.update({
         "provider": None, "model": None, "latency_seconds": 0.0,
         "token_usage": None, "attempts": 0, "retry_wait_seconds": 0.0,
@@ -750,6 +829,10 @@ def build_answer_chain(
         (
             lambda values: _deterministic_notification_answer(values) is not None,
             RunnableLambda(lambda values: _deterministic_notification_answer(values)),
+        ),
+        (
+            lambda values: _wants_notification_list(str(values.get("question") or "")),
+            RunnableLambda(_retrieved_notification_listing),
         ),
         answer,
     )

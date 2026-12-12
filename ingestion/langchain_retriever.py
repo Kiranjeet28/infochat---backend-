@@ -5,13 +5,15 @@ from __future__ import annotations
 import re
 from datetime import datetime
 import logging
+import time
+from contextvars import ContextVar, Token
 from typing import Any
 
 from langchain_core.documents import Document
 from langchain_core.retrievers import BaseRetriever
 from langchain_core.callbacks import CallbackManagerForRetrieverRun
 
-from ingestion.retrieve import retrieve
+from ingestion.retrieve import RETRIEVAL_TOTAL_TIMEOUT_SECONDS, retrieve
 from ingestion.retrieval_config import RRF_K, TOP_K
 from ingestion.answer_config import (
     MODEL_INPUT_EXCLUDED_CATEGORIES,
@@ -22,6 +24,15 @@ from ingestion.answer_config import (
 )
 
 logger = logging.getLogger(__name__)
+_RETRIEVAL_REQUEST_ID: ContextVar[str] = ContextVar("retrieval_request_id", default="unavailable")
+
+
+def set_retrieval_request_id(value: str) -> Token[str]:
+    return _RETRIEVAL_REQUEST_ID.set(value)
+
+
+def reset_retrieval_request_id(token: Token[str]) -> None:
+    _RETRIEVAL_REQUEST_ID.reset(token)
 
 
 _FUTURE_INTENT = re.compile(
@@ -88,9 +99,46 @@ _UNRESOLVED_NAMED_SESSION = re.compile(
 )
 _INFOCASCADE_NOTIFICATION_INTENT = re.compile(
     r"\b(?:infocascade|notice|notices|notification|notifications|publisher|published|posted|"
-    r"date[ -]?sheet|reappear|examination\s+form\s+schedule|exam(?:ination)?\s+fee)\b",
+    r"date[ -]?sheet|datesheet|reappear|examination\s+form\s+schedule|exam(?:ination)?s?|ESE|"
+    r"open\s+elective|elective|OE(?:\s*[- ]?II)?|struck\s*[- ]?off|results?)\b",
     re.IGNORECASE,
 )
+_ALL_RESULTS_INTENT = re.compile(r"\b(?:all|every|available|list(?:\s+all)?|show\s+all)\b", re.I)
+_DATE_SHEET_ALIAS = re.compile(r"\bdatesheet\b|\bexam\s+(?:time\s*table|schedule)\b", re.I)
+
+
+def _normalize_notification_query(query: str) -> str:
+    """Canonicalize common InfoCascade notification wording without changing facts."""
+    value = query
+    value = _DATE_SHEET_ALIAS.sub("date sheet", value)
+    value = re.sub(r"\bopen\s+elective\s*[- ]?II\b", "open elective II", value, flags=re.I)
+    value = re.sub(r"\bOE\s*[- ]?II\b|\bOE\b", "open elective II", value, flags=re.I)
+    value = re.sub(r"(?<!open )\belective\s*[- ]?II\b", "open elective II", value, flags=re.I)
+    value = re.sub(r"\bstruck\s*[- ]\s*off\b", "struck off", value, flags=re.I)
+    value = re.sub(r"\bresults\b", "result", value, flags=re.I)
+    value = re.sub(r"\bESE\b", "end semester examination", value, flags=re.I)
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def _notification_query_variants(query: str, category: str | None) -> list[str]:
+    normalized = _normalize_notification_query(query)
+    variants = [normalized]
+    if category == "date_sheet":
+        variants.append(re.sub(r"\bdate\s+sheet\b", "datesheet", normalized, flags=re.I))
+    elif category == "open_elective":
+        variants.append(
+            re.sub(r"\bopen\s+elective(?:\s+II)?\b", "OE-II", normalized, flags=re.I)
+        )
+    elif category == "exams":
+        variants.append(re.sub(r"\bend\s+semester\s+examination\b", "ESE", normalized, flags=re.I))
+    elif category == "results" and "provisional" not in normalized.casefold():
+        variants.append(f"provisional result {normalized}")
+    unique = []
+    for variant in variants:
+        variant = re.sub(r"\s+", " ", variant).strip()
+        if variant and variant not in unique:
+            unique.append(variant)
+    return unique[:2]
 
 
 def is_infocascade_notification_query(query: str) -> bool:
@@ -119,6 +167,38 @@ def _is_restricted_notification_row(row: dict[str, Any]) -> bool:
         or any(normalize_marker(item) in values for item in MODEL_INPUT_EXCLUDED_TITLE_MARKERS)
         or any(marker in value for marker in restricted_notice_patterns() for value in values)
     )
+
+
+def _notification_category(query: str) -> str | None:
+    query = _normalize_notification_query(query)
+    if re.search(r"\bdate\s+sheet\b", query, re.I):
+        return "date_sheet"
+    if re.search(r"\b(?:open\s+elective|elective\s*[- ]?II|OE\s*[- ]?II|choice\s+filling)\b", query, re.I):
+        return "open_elective"
+    if re.search(r"\bstruck\s*[- ]?off\b", query, re.I):
+        return "struck_off"
+    if re.search(r"\bresults?\b", query, re.I):
+        return "results"
+    if re.search(r"\b(?:exams?|examinations?|ESE)\b", query, re.I):
+        return "exams"
+    return None
+
+
+def _row_matches_notification_category(row: dict[str, Any], category: str | None) -> bool:
+    if not category:
+        return True
+    text = " ".join((
+        str(row.get("title") or ""), str(row.get("chunk_text") or ""),
+        str(row.get("category") or ""),
+    )).casefold().replace("_", " ")
+    patterns = {
+        "date_sheet": r"date\s*[- ]?sheet|datesheet|exam\s+(?:time\s*table|schedule)",
+        "open_elective": r"open\s+elective|\bOE\s*[- ]?II\b|\bOE\b|elective\s*[- ]?II|choice\s+filling",
+        "struck_off": r"struck\s*[- ]?off",
+        "results": r"\bresults?\b|provisional\s+result",
+        "exams": r"\bexam(?:ination)?s?\b|\bESE\b|date\s*[- ]?sheet|datesheet",
+    }
+    return bool(re.search(patterns[category], text, re.IGNORECASE))
 
 
 def _academic_session_keys(text: str) -> set[str]:
@@ -239,7 +319,7 @@ def _row_has_requested_exam_session(row: dict[str, Any], requested: set[str]) ->
     row_text = " ".join((str(row.get("title") or ""), str(row.get("chunk_text") or "")))
     session_matches = list(_EXAM_SESSION.finditer(row_text))
     if not session_matches:
-        return True
+        return False
     for match in session_matches:
         session = f"{match.group('month')[:3].title()}-{match.group('year')}"
         if session not in requested:
@@ -274,6 +354,9 @@ def _topic_rank_score(row: dict[str, Any], question: str) -> float:
     requested_date = _requested_publication_date(question)
     if requested_date and _normalize_publication_date(row.get("published_at")) == requested_date:
         score += 0.5
+    requested_sessions = _exam_sessions(question)
+    if requested_sessions and _row_has_requested_exam_session(row, requested_sessions):
+        score += 0.3
     if _DATE_SHEET_INTENT.search(question) and _FINAL_INTENT.search(question):
         if "final" in title and "date sheet" in title:
             score += 0.05
@@ -340,7 +423,9 @@ def _normalize_publication_date(value: Any) -> str | None:
     return None
 
 
-def _merge_results(result_sets: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
+def _merge_results(
+    result_sets: list[list[dict[str, Any]]], *, max_results: int = TOP_K
+) -> list[dict[str, Any]]:
     scores: dict[str, float] = {}
     rows_by_chunk: dict[str, dict[str, Any]] = {}
     for rows in result_sets:
@@ -377,7 +462,7 @@ def _merge_results(result_sets: list[list[dict[str, Any]]]) -> list[dict[str, An
             continue
         seen_notices.add(notice_id)
         distinct_notices.append(row)
-        if len(distinct_notices) >= TOP_K:
+        if len(distinct_notices) >= max_results:
             break
     return distinct_notices
 
@@ -394,7 +479,20 @@ class NoticeRetriever(BaseRetriever):
         *,
         run_manager: CallbackManagerForRetrieverRun,
     ) -> list[Document]:
-        queries = [query]
+        started = time.monotonic()
+        notification_query = is_infocascade_notification_query(query)
+        normalized_query = _normalize_notification_query(query) if notification_query else query
+        category = _notification_category(normalized_query) if notification_query else None
+        wants_all = bool(_ALL_RESULTS_INTENT.search(query))
+        broad_category = bool(category) and not (
+            _EXAM_FORM_INTENT.search(query) or _EXAM_FEE_INTENT.search(query)
+        )
+        result_limit = 50 if wants_all or broad_category else TOP_K
+        notification_deadline = time.monotonic() + RETRIEVAL_TOTAL_TIMEOUT_SECONDS
+        queries = (
+            _notification_query_variants(normalized_query, category)
+            if notification_query else [normalized_query]
+        )
         history_query = (
             None
             if _is_official_schedule_question(query)
@@ -413,7 +511,7 @@ class NoticeRetriever(BaseRetriever):
         holiday_query = _holiday_search_query(query)
         if holiday_query and holiday_query not in queries:
             queries.append(holiday_query)
-        for exam_query in _exam_search_queries(query):
+        for exam_query in _exam_search_queries(normalized_query):
             if exam_query not in queries:
                 queries.append(exam_query)
 
@@ -422,14 +520,20 @@ class NoticeRetriever(BaseRetriever):
             _exam_sessions(query) if _EXAM_QUERY_INTENT.search(query) else set()
         )
         for search_query in queries:
-            results = retrieve(
-                search_query,
-                department=self.department,
-                semester=calendar_session or self.semester,
-            )
+            if notification_query and time.monotonic() >= notification_deadline:
+                break
+            retrieve_kwargs = {
+                "department": self.department,
+                "semester": calendar_session or self.semester,
+            }
+            if notification_query:
+                retrieve_kwargs["match_count"] = result_limit
+                retrieve_kwargs["deadline"] = notification_deadline
+            results = retrieve(search_query, **retrieve_kwargs)
             if not isinstance(results, str):  # retrieve returns this for "not found".
-                if is_infocascade_notification_query(query):
+                if notification_query:
                     results = [row for row in results if _is_infocascade_notification_row(row)]
+                    results = [row for row in results if _row_matches_notification_category(row, category)]
                     requested_sessions = _academic_session_keys(query)
                     if requested_sessions:
                         results = [
@@ -450,7 +554,7 @@ class NoticeRetriever(BaseRetriever):
                         == calendar_session.casefold()
                     ]
                 result_sets.append(results)
-        results = result_sets[0] if len(queries) == 1 and result_sets else _merge_results(result_sets)
+        results = _merge_results(result_sets, max_results=result_limit)
         requested_publication_date = _requested_publication_date(query)
         if requested_publication_date:
             results = _restrict_to_requested_publication_date(
@@ -465,15 +569,17 @@ class NoticeRetriever(BaseRetriever):
                     str(row.get("notice_id") or ""),
                 ),
             )[:TOP_K]
-        if len(queries) > 1:
-            results = sorted(results, key=lambda row: (
-                -_topic_rank_score(row, query), str(row.get("title") or "").casefold(),
-                str(row.get("notice_id") or ""),
-            ))
+        results = sorted(results, key=lambda row: (
+            -_topic_rank_score(row, query), str(row.get("title") or "").casefold(),
+            str(row.get("notice_id") or ""),
+        ))[:result_limit]
 
         logger.info(
-            "status=notification_retrieval query_chars=%d query_variants=%d result_count=%d exact_publication_date=%s",
-            len(query), len(queries), len(results), bool(requested_publication_date),
+            "status=notification_retrieval request_id=%s query_chars=%d query_variants=%d result_count=%d result_ids=%s category=%s exact_publication_date=%s duration_ms=%d",
+            _RETRIEVAL_REQUEST_ID.get(), len(query), len(queries), len(results),
+            [str(row.get("notice_id")) for row in results if row.get("notice_id")],
+            category or "none", bool(requested_publication_date),
+            round((time.monotonic() - started) * 1000),
         )
 
         documents: list[Document] = []
